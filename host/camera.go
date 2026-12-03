@@ -3,6 +3,7 @@ package main
 // Camera capture is intentionally on demand. No listener or background recorder.
 import (
  "context"
+ "syscall"
  "encoding/json"
  "errors"
  "fmt"
@@ -16,6 +17,28 @@ import (
 
 const cameraPython = "/opt/maincreate/camera/venv/bin/python"
 const cameraFFmpeg = "/usr/bin/ffmpeg"
+
+// Only fixed package names and a fixed private environment may be installed.
+func installCameraDependencies(backend string)(string,error){
+ if backend!="depthai"&&backend!="uvc"{return "",errors.New("unsupported camera backend")}
+ if os.Geteuid()!=0{return "",errors.New("camera dependency installation requires root")}
+ ctx,cancel:=context.WithTimeout(context.Background(),10*time.Minute);defer cancel()
+ packages:=[]string{"ffmpeg"};if backend=="depthai"{packages=[]string{"python3-venv"}}
+ run:=func(path string,args ...string)error{cmd:=cameraCommand(ctx,path,args...);cmd.Env=append(cmd.Env,"DEBIAN_FRONTEND=noninteractive");return cmd.Run()}
+ if err:=run("/usr/bin/apt-get","update");err!=nil{return "",fmt.Errorf("apt update: %w",err)}
+ if err:=run("/usr/bin/apt-get",append([]string{"install","-y"},packages...)...);err!=nil{return "",fmt.Errorf("camera packages: %w",err)}
+ if backend=="depthai"{
+  for _,p:=range []string{"/opt/maincreate","/opt/maincreate/camera","/opt/maincreate/camera/venv"}{
+   if err:=os.Mkdir(p,0755);err!=nil&&!os.IsExist(err){return "",err}
+   info,err:=os.Lstat(p);if err!=nil{return "",err};st,ok:=info.Sys().(*syscall.Stat_t);if !ok||st.Uid!=0||!info.IsDir()||info.Mode().Perm()&0022!=0{return "",errors.New("unsafe camera environment directory")}
+  }
+  if err:=run("/usr/bin/python3","-m","venv","/opt/maincreate/camera/venv");err!=nil{return "",err}
+  if err:=run(cameraPython,"-I","-m","pip","--isolated","install","--only-binary=:all:","depthai==3.13.0","opencv-python-headless==4.12.0.88");err!=nil{return "",fmt.Errorf("DepthAI package installation: %w",err)}
+  if err:=run(cameraPython,"-I","-c","import depthai, cv2; assert depthai.__version__ == \"3.13.0\"");err!=nil{return "",err}
+ }
+ return "Camera dependencies installed: "+backend,nil
+}
+
 var cameraIDPattern = regexp.MustCompile("^depthai:[A-Za-z0-9]{1,64}$|^uvc:video[0-9]{1,5}$")
 
 type cameraInfo struct {
