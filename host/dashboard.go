@@ -30,6 +30,8 @@ var cameraView struct {
  id string
  frame []byte
  lensPosition *int
+ whiteBalance *int
+ frameAt time.Time
  mode string
  cancel context.CancelFunc
  generation uint64
@@ -117,7 +119,7 @@ func dashFrame(w http.ResponseWriter,r *http.Request){
  cameraView.Lock();defer cameraView.Unlock()
  if !cameraView.frameExpires.IsZero()&&time.Now().After(cameraView.frameExpires){cameraView.frame=nil;cameraView.frameExpires=time.Time{}}
  if len(cameraView.frame)==0{http.Error(w,"No frame yet",404);return}
- if cameraView.lensPosition!=nil{w.Header().Set("X-Lens-Position",strconv.Itoa(*cameraView.lensPosition))};w.Header().Set("X-Camera-ID",cameraView.id);w.Header().Set("Content-Type","image/jpeg");_,_=w.Write(cameraView.frame)
+ if cameraView.lensPosition!=nil{w.Header().Set("X-Lens-Position",strconv.Itoa(*cameraView.lensPosition))};if cameraView.whiteBalance!=nil{w.Header().Set("X-White-Balance-K",strconv.Itoa(*cameraView.whiteBalance))};w.Header().Set("X-Camera-ID",cameraView.id);w.Header().Set("Content-Type","image/jpeg");_,_=w.Write(cameraView.frame)
 }
 func dashCameraControl(w http.ResponseWriter,r *http.Request){
  if r.Method!="POST"||r.Header.Get("X-MainCreate-Preview")!="1"{http.Error(w,"Method not allowed",405);return}
@@ -130,10 +132,10 @@ func dashCameraControl(w http.ResponseWriter,r *http.Request){
  cameraDiscoveryCache.Lock();cameraDiscoveryCache.cameras=cams;cameraDiscoveryCache.at=time.Now();cameraDiscoveryCache.Unlock()
  duration:=5*time.Minute;if action=="snapshot"{duration=45*time.Second}
  ctx,cancel:=context.WithTimeout(context.Background(),duration)
- cameraView.Lock();cameraView.mode="preview";cameraView.id=id;cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;cameraView.Unlock()
+ cameraView.Lock();cameraView.mode="preview";cameraView.id=id;cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;cameraView.Unlock()
  go func(){
   defer cameraLock.Unlock();defer cancel()
-  defer func(){cameraView.Lock();cameraView.mode="";cameraView.cancel=nil;if action=="live"{cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.frameExpires=time.Time{}}else if len(cameraView.frame)>0{cameraView.frameExpires=time.Now().Add(5*time.Minute)};cameraView.Unlock()}()
+  defer func(){cameraView.Lock();cameraView.mode="";cameraView.cancel=nil;if action=="live"{cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{}}else if len(cameraView.frame)>0{cameraView.frameExpires=time.Now().Add(5*time.Minute)};cameraView.Unlock()}()
   if e:=runPreview(ctx,id,action=="snapshot");e!=nil&&ctx.Err()==nil{log.Printf("camera preview: %v",e)}
  }()
  dashJSON(w,map[string]bool{"ok":true})
@@ -150,14 +152,15 @@ func runPreview(ctx context.Context,id string,single bool)error{
  }
  if e=cmd.Start();e!=nil{return e};done:=make(chan error,1);go func(){done<-cmd.Wait()}()
  ticker:=time.NewTicker(200*time.Millisecond);defer ticker.Stop()
+ var previousMod time.Time
  for{select{
  case e:=<-done:return e
  case <-ctx.Done():<-done;return ctx.Err()
  case <-ticker.C:
-  b,e:=os.ReadFile(path);if e==nil&&len(b)>4&&len(b)<4*1024*1024&&b[0]==255&&b[1]==216&&b[len(b)-2]==255&&b[len(b)-1]==217{
+  info,e:=os.Stat(path);if e!=nil||!info.ModTime().After(previousMod){continue};b,e:=os.ReadFile(path);if e==nil&&len(b)>4&&len(b)<4*1024*1024&&b[0]==255&&b[1]==216&&b[len(b)-2]==255&&b[len(b)-1]==217{
    var lens *int
    if strings.HasPrefix(id,"depthai:"){if raw,err:=os.ReadFile(path+".lens");err==nil{if n,err:=strconv.Atoi(strings.TrimSpace(string(raw)));err==nil&&n>=0&&n<=255{lens=&n}}}
-   cameraView.Lock();cameraView.frame=b;cameraView.lensPosition=lens;cameraView.Unlock()
+   var wb *int;if strings.HasPrefix(id,"depthai:"){if raw,e:=os.ReadFile(path+".wb");e==nil{if n,e:=strconv.Atoi(strings.TrimSpace(string(raw)));e==nil&&n>=1000&&n<=12000{wb=&n}}};previousMod=info.ModTime();cameraView.Lock();cameraView.frame=b;cameraView.lensPosition=lens;cameraView.whiteBalance=wb;cameraView.frameAt=time.Now();cameraView.Unlock()
    if single{_ = cmd.Process.Kill();<-done;return nil}
   }
  }}
@@ -184,6 +187,8 @@ with dai.Device(devices[0]) as device:
             if current != previous:
                 control=dai.CameraControl()
                 apply_exposure(control,current)
+                if previous is None or current.get("white_balance_k") != previous.get("white_balance_k"):
+                    apply_white_balance(control,current)
                 if previous is None or current.get("focus") != previous.get("focus") or current.get("autofocus") != previous.get("autofocus"):
                     apply_focus(control,current,supported)
                 controls.send(control)
@@ -193,6 +198,8 @@ with dai.Device(devices[0]) as device:
             if supported:
                 with open(path+".lens.tmp","w") as f: f.write(str(packet.getLensPosition()))
                 os.replace(path+".lens.tmp",path+".lens")
+            with open(path+".wb.tmp","w") as f: f.write(str(packet.getColorTemperature()))
+            os.replace(path+".wb.tmp",path+".wb")
             if cv2.imwrite(path+".tmp.jpg",packet.getCvFrame()): os.replace(path+".tmp.jpg",path)
 `
 func startDashboard() func(){
