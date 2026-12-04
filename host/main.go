@@ -112,6 +112,7 @@ func report(c config,id string,ok bool,message string)error{
  return post(c.Controller,"/api/agent/actions/complete",c.Token,map[string]any{"id":c.ID,"action_id":id,"success":ok,"message":message},nil)
 }
 func run()error{
+ stopDashboard:=startDashboard();defer stopDashboard()
  if _,e:=load();e!=nil{log.Print("Unpaired; waiting for controller enrollment")}
  sig:=make(chan os.Signal,1);signal.Notify(sig,syscall.SIGTERM,syscall.SIGINT);stopAdvertising:=advertise();defer stopAdvertising()
  tick:=time.NewTicker(10*time.Second);defer tick.Stop()
@@ -126,7 +127,7 @@ func run()error{
    if time.Since(lastInventory)>2*time.Minute{
     e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"fabricCapabilities":nativeFabricCapabilities,"packages":packages()},nil);lastInventory=time.Now()
    }else{e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"fabricCapabilities":nativeFabricCapabilities},nil)}
-   if e!=nil{log.Printf("heartbeat: %v",e)};lastHeartbeat=time.Now()
+   if e!=nil{log.Printf("heartbeat: %v",e)}else{dashHeartbeat()};lastHeartbeat=time.Now()
   }
   // Read-only discovery occurs on startup and every minute. An unreadable
   // sysfs is NOT an empty inventory: preserve the previous observations.
@@ -367,6 +368,7 @@ func uploadFabricAsset(c config,jobID,name,mime string,payload []byte)error{
 func executeFabricJob(c config,job fabricJob)error{
  if job.ID==""||len(job.Steps)==0||len(job.Steps)>8{return errors.New("invalid claimed Fabric job")}
  statuses:=make([]map[string]string,0,len(job.Steps));failed:=false
+ finishDashboard:=dashJobStart(job);defer func(){finishDashboard(!failed)}()
  logLines:=[]string{}
  for _,step:=range job.Steps{
   status:="completed"
