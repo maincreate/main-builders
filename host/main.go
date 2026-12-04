@@ -23,7 +23,7 @@ import (
  "time"
 )
 
-const version="0.8.17"
+const version="0.8.18"
 var nativeFabricCapabilities=[]string{"host.snapshot","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","sdk.camera.install"}
 var dataDir=getenv("MAIN_HOST_DATA_DIR","/var/lib/maincreate")
 var configPath=filepath.Join(dataDir,"host.json")
@@ -125,8 +125,8 @@ func run()error{
   c,e:=load();if e!=nil{continue}
   if time.Since(lastHeartbeat)>30*time.Second{
    if time.Since(lastInventory)>2*time.Minute{
-    e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"fabricCapabilities":nativeFabricCapabilities,"packages":packages()},nil);lastInventory=time.Now()
-   }else{e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"fabricCapabilities":nativeFabricCapabilities},nil)}
+    e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"webClient":dashboardReport(),"fabricCapabilities":nativeFabricCapabilities,"packages":packages()},nil);lastInventory=time.Now()
+   }else{e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"webClient":dashboardReport(),"fabricCapabilities":nativeFabricCapabilities},nil)}
    if e!=nil{log.Printf("heartbeat: %v",e)}else{dashHeartbeat()};lastHeartbeat=time.Now()
   }
   // Read-only discovery occurs on startup and every minute. An unreadable

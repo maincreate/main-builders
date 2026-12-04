@@ -2,9 +2,7 @@ package main
 
 import (
  "context"
- "crypto/rand"
- "crypto/subtle"
- "encoding/hex"
+ "crypto/tls"
  "encoding/json"
  "fmt"
  "log"
@@ -156,22 +154,18 @@ with dai.Device(devices[0]) as device:
             if cv2.imwrite(path+".tmp.jpg",q.get().getCvFrame()): os.replace(path+".tmp.jpg",path)
 `
 func startDashboard() func(){
- addr:=getenv("MAIN_HOST_DASHBOARD_ADDR","127.0.0.1:8080")
- if addr=="off"{return func(){}}
- // Local-only by default; remote access through authenticated SSH forwarding.
- host,_,e:=net.SplitHostPort(addr);if e!=nil||host!="127.0.0.1"{log.Print("dashboard requires loopback binding");return func(){}}
+ addr:=getenv("MAIN_HOST_DASHBOARD_ADDR","0.0.0.0:8080")
+ if addr=="off"{setDashboardHealth("disabled","","");return func(){}}
+ _,port,e:=net.SplitHostPort(addr);if e!=nil{setDashboardHealth("error","","Invalid listener address");return func(){}}
+ address:="https://"+net.JoinHostPort(hostname()+func()string{if strings.Contains(hostname(),"."){return ""};return ".local"}(),port)
  if b,e:=os.ReadFile(filepath.Join(dataDir,"dashboard-history.json"));e==nil{_ = json.Unmarshal(b,&dashboardState.history)}
- // Random local session key delivered only through the owner-readable file.
- keyPath:=filepath.Join(dataDir,"dashboard-key")
- key,e:=os.ReadFile(keyPath);if e!=nil||len(key)!=64{raw:=make([]byte,32);if _,e=rand.Read(raw);e!=nil{return func(){}};key=[]byte(hex.EncodeToString(raw));if e=os.WriteFile(keyPath,key,0600);e!=nil{return func(){}}}
+ cert,e:=dashboardTLS();if e!=nil{setDashboardHealth("error",address,"TLS certificate unavailable");log.Printf("dashboard TLS: %v",e);return func(){}}
+ listener,e:=net.Listen("tcp",addr);if e!=nil{setDashboardHealth("error",address,"Listener unavailable");log.Printf("dashboard listen: %v",e);return func(){}}
  mux:=http.NewServeMux()
  mux.HandleFunc("/",func(w http.ResponseWriter,r *http.Request){if r.URL.Path!="/"{http.NotFound(w,r);return};w.Header().Set("Content-Type","text/html; charset=utf-8");_,_=w.Write([]byte(dashboardHTML))})
  mux.HandleFunc("/api/status",dashStatus);mux.HandleFunc("/api/processes",dashProcesses);mux.HandleFunc("/api/history",dashHistory);mux.HandleFunc("/api/devices",dashDevices);mux.HandleFunc("/api/cameras",dashCameras);mux.HandleFunc("/api/frame",dashFrame);mux.HandleFunc("/api/camera",dashCameraControl)
- server:=&http.Server{Addr:addr,ReadHeaderTimeout:5*time.Second,ReadTimeout:10*time.Second,WriteTimeout:30*time.Second,IdleTimeout:30*time.Second,Handler:http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
-  w.Header().Set("Cache-Control","no-store");w.Header().Set("X-Content-Type-Options","nosniff");w.Header().Set("X-Frame-Options","DENY");w.Header().Set("Referrer-Policy","no-referrer")
-  _,password,ok:=r.BasicAuth();if !ok||subtle.ConstantTimeCompare([]byte(password),key)!=1{w.Header().Set("WWW-Authenticate",`Basic realm="MainCreate local builder"`);http.Error(w,"Unauthorized",401);return}
-  mux.ServeHTTP(w,r)
- })}
- go func(){if e:=server.ListenAndServe();e!=nil&&e!=http.ErrServerClosed{log.Printf("dashboard: %v",e)}}()
- return func(){_ = server.Close()}
+ server:=&http.Server{Addr:addr,ReadHeaderTimeout:5*time.Second,ReadTimeout:15*time.Second,WriteTimeout:30*time.Second,IdleTimeout:30*time.Second,TLSConfig:&tls.Config{MinVersion:tls.VersionTLS12,Certificates:[]tls.Certificate{cert}},Handler:dashboardAuth(mux,authenticateLinux)}
+ setDashboardHealth("online",address,"")
+ go func(){if e:=server.ServeTLS(listener,"","");e!=nil&&e!=http.ErrServerClosed{setDashboardHealth("error",address,"Web service stopped");log.Printf("dashboard: %v",e)}}()
+ return func(){_ = server.Close();setDashboardHealth("offline",address,"")}
 }
