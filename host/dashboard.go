@@ -37,7 +37,7 @@ func dashHeartbeat(){dashboardState.Lock();dashboardState.heartbeat=time.Now();d
 func dashJobStart(j fabricJob) func(bool){
  dashboardState.Lock()
  started:=time.Now().UTC()
- item:=map[string]any{"id":j.ID,"steps":j.Steps,"started":started,"result":"running"}
+ item:=map[string]any{"id":j.ID,"steps":j.Steps,"source":"MainCreate","started":started,"result":"running"}
  dashboardState.active=item
  dashboardState.Unlock()
  return func(ok bool){
@@ -75,12 +75,24 @@ func dashStatus(w http.ResponseWriter,r *http.Request){
  snap,_:=hostSnapshot(c);var host any;_ = json.Unmarshal(snap,&host)
  dashJSON(w,map[string]any{"hostname":hostname(),"version":version,"network":interfaces,"registered":e==nil,"controller":c.Controller,"heartbeat":heartbeat,"controller_online":!heartbeat.IsZero()&&time.Since(heartbeat)<2*time.Minute,"github":github,"github_service":unit,"host":host,"active":active})
 }
-func dashProcesses(w http.ResponseWriter,r *http.Request){
- ctx,cancel:=context.WithTimeout(r.Context(),3*time.Second);defer cancel()
- b,e:=exec.CommandContext(ctx,"/usr/bin/ps","-eo","pid,comm,pcpu,pmem,etime","--sort=-pcpu").Output()
- if e!=nil{http.Error(w,"Process inventory unavailable",503);return}
- lines:=strings.Split(strings.TrimSpace(string(b)),"\n");if len(lines)>31{lines=lines[:31]}
- dashJSON(w,lines)
+// Only actual Fabric jobs and GitHub runner workers are shown, never general host processes.
+func dashJobs(w http.ResponseWriter,r *http.Request){
+ dashboardState.Lock()
+ items:=[]map[string]any{}
+ if dashboardState.active!=nil{item:=map[string]any{};for k,v:=range dashboardState.active{item[k]=v};item["source"]="MainCreate";items=append(items,item)}
+ dashboardState.Unlock()
+ // The official runner launches one Runner.Worker for a claimed job. Report
+ // worker activity only if it belongs to this managed runner installation.
+ entries,e:=os.ReadDir("/proc");if e!=nil{http.Error(w,"Runner activity unavailable",503);return}
+ for _,entry:=range entries{
+  pid:=entry.Name();if _,e:=strconv.Atoi(pid);e!=nil{continue}
+  exe,e:=os.Readlink(filepath.Join("/proc",pid,"exe"));if e!=nil||exe!=filepath.Join(runnerDir,"bin","Runner.Worker"){continue}
+  ctx,cancel:=context.WithTimeout(r.Context(),2*time.Second)
+  elapsed,e:=exec.CommandContext(ctx,"/usr/bin/ps","-p",pid,"-o","etimes=").Output();cancel()
+  if e!=nil{continue};seconds,e:=strconv.Atoi(strings.TrimSpace(string(elapsed)));if e!=nil{continue}
+  items=append(items,map[string]any{"id":"GitHub worker "+pid,"source":"GitHub Actions","result":"running","started":time.Now().Add(-time.Duration(seconds)*time.Second).UTC()})
+ }
+ dashJSON(w,items)
 }
 func dashHistory(w http.ResponseWriter,r *http.Request){
  dashboardState.Lock();defer dashboardState.Unlock();pruneDashboardHistory()
@@ -178,7 +190,7 @@ func startDashboard() func(){
  listener,e:=net.Listen("tcp",addr);if e!=nil{setDashboardHealth("error",address,"Listener unavailable");log.Printf("dashboard listen: %v",e);return func(){}}
  mux:=http.NewServeMux()
  mux.HandleFunc("/",func(w http.ResponseWriter,r *http.Request){if r.URL.Path!="/"{http.NotFound(w,r);return};w.Header().Set("Content-Type","text/html; charset=utf-8");_,_=w.Write([]byte(dashboardHTML))})
- mux.HandleFunc("/api/camera/settings",dashCameraSettings);mux.HandleFunc("/api/status",dashStatus);mux.HandleFunc("/api/processes",dashProcesses);mux.HandleFunc("/api/history",dashHistory);mux.HandleFunc("/api/devices",dashDevices);mux.HandleFunc("/api/cameras",dashCameras);mux.HandleFunc("/api/frame",dashFrame);mux.HandleFunc("/api/camera",dashCameraControl)
+ mux.HandleFunc("/api/camera/settings",dashCameraSettings);mux.HandleFunc("/api/status",dashStatus);mux.HandleFunc("/api/jobs",dashJobs);mux.HandleFunc("/api/history",dashHistory);mux.HandleFunc("/api/devices",dashDevices);mux.HandleFunc("/api/cameras",dashCameras);mux.HandleFunc("/api/frame",dashFrame);mux.HandleFunc("/api/camera",dashCameraControl)
  server:=&http.Server{Addr:addr,ReadHeaderTimeout:5*time.Second,ReadTimeout:15*time.Second,WriteTimeout:30*time.Second,IdleTimeout:30*time.Second,TLSConfig:&tls.Config{MinVersion:tls.VersionTLS12,Certificates:[]tls.Certificate{cert}},Handler:dashboardAuth(mux,authenticateLinux)}
  setDashboardHealth("online",address,"")
  go func(){if e:=server.ServeTLS(listener,"","");e!=nil&&e!=http.ErrServerClosed{setDashboardHealth("error",address,"Web service stopped");log.Printf("dashboard: %v",e)}}()
