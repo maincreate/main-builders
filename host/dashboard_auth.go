@@ -5,6 +5,7 @@ import (
  "crypto/elliptic"
  "crypto/rand"
  "crypto/tls"
+ "crypto/subtle"
  "crypto/x509"
  "crypto/x509/pkix"
  "encoding/hex"
@@ -12,6 +13,7 @@ import (
  "math/big"
  "net"
  "net/http"
+ "net/url"
  "os"
  "os/exec"
  "os/user"
@@ -98,31 +100,52 @@ func dashboardTLS()(tls.Certificate,error){
  cb:=pem.EncodeToMemory(&pem.Block{Type:"CERTIFICATE",Bytes:der});pk:=pem.EncodeToMemory(&pem.Block{Type:"PRIVATE KEY",Bytes:kb})
  if e=os.WriteFile(keyPath,pk,0600);e!=nil{return tls.Certificate{},e};if e=os.WriteFile(certPath,cb,0644);e!=nil{return tls.Certificate{},e};return tls.X509KeyPair(cb,pk)
 }
+// Browsers can send Origin: null for form posts with no-referrer policy.
+// Require a random same-site login nonce in addition to rejecting explicit cross-site origins.
+func dashboardOriginOK(r *http.Request)bool{
+ if r.Header.Get("Sec-Fetch-Site")=="cross-site"{return false}
+ origin:=r.Header.Get("Origin")
+ if origin==""||origin=="null"{return r.Header.Get("Sec-Fetch-Site")=="same-origin"}
+ u,e:=url.Parse(origin);return e==nil&&u.Scheme=="https"&&strings.EqualFold(u.Host,r.Host)&&u.Path==""&&u.RawQuery==""&&u.User==nil&&u.Fragment==""
+}
+func loginNonce(w http.ResponseWriter)string{
+ raw:=make([]byte,32);if _,e:=rand.Read(raw);e!=nil{return ""}
+ nonce:=hex.EncodeToString(raw)
+ http.SetCookie(w,&http.Cookie{Name:"__Host-maincreate_login",Value:nonce,Path:"/",Secure:true,HttpOnly:true,SameSite:http.SameSiteStrictMode,MaxAge:600})
+ return nonce
+}
 type dashSession struct{expires time.Time}
 type dashAttempt struct{count int;until time.Time}
 func dashboardAuth(next http.Handler, verify func(context.Context,string,string)bool)http.Handler{
  var mu sync.Mutex; sessions:=map[string]dashSession{};attempts:=map[string]dashAttempt{};var global dashAttempt
  return http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
-  w.Header().Set("Cache-Control","no-store");w.Header().Set("X-Content-Type-Options","nosniff");w.Header().Set("X-Frame-Options","DENY");w.Header().Set("Referrer-Policy","no-referrer");w.Header().Set("Content-Security-Policy","default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
+  w.Header().Set("Cache-Control","no-store");w.Header().Set("X-Content-Type-Options","nosniff");w.Header().Set("X-Frame-Options","DENY");w.Header().Set("Referrer-Policy","same-origin");w.Header().Set("Content-Security-Policy","default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'")
   if r.TLS==nil{http.Error(w,"HTTPS required",403);return}
   now:=time.Now();cookie,_:=r.Cookie("maincreate_builder");token:="";if cookie!=nil{token=cookie.Value}
   mu.Lock();for k,v:=range sessions{if now.After(v.expires){delete(sessions,k)}};_,ok:=sessions[token];mu.Unlock()
   if r.URL.Path=="/login"{
    if r.Method=="GET"{if ok{http.Redirect(w,r,"/",303);return};renderDashboardLogin(w,"");return}
    if r.Method!="POST"{http.Error(w,"Method not allowed",405);return}
-   if r.Header.Get("Origin")!="https://"+r.Host{http.Error(w,"Origin rejected",403);return}
+   if !dashboardOriginOK(r){http.Error(w,"Origin rejected",403);return}
    r.Body=http.MaxBytesReader(w,r.Body,4096);if e:=r.ParseForm();e!=nil{http.Error(w,"Invalid login",400);return}
+   nonce,e:=r.Cookie("__Host-maincreate_login");if e!=nil||len(nonce.Value)!=64||subtle.ConstantTimeCompare([]byte(nonce.Value),[]byte(r.FormValue("csrf")))!=1{http.Error(w,"Login expired; reload the login page",403);return}
    ip,_,_:=net.SplitHostPort(r.RemoteAddr);mu.Lock();for k,v:=range attempts{if now.After(v.until){delete(attempts,k)}};a:=attempts[ip];if now.After(a.until){a=dashAttempt{0,now.Add(time.Minute)}};if now.After(global.until){global=dashAttempt{0,now.Add(time.Minute)}};if a.count>=5||global.count>=30{mu.Unlock();http.Error(w,"Too many login attempts",429);return};a.count++;global.count++;attempts[ip]=a;mu.Unlock()
-   if !verify(r.Context(),r.FormValue("username"),r.FormValue("password")){w.WriteHeader(401);renderDashboardLogin(w,"Invalid username or password.");return}
+   if !verify(r.Context(),r.FormValue("username"),r.FormValue("password")){renderDashboardLogin(w,"Invalid username or password.");return}
    raw:=make([]byte,32);if _,e:=rand.Read(raw);e!=nil{http.Error(w,"Session unavailable",503);return};newToken:=hex.EncodeToString(raw)
    mu.Lock();if len(sessions)>=256{mu.Unlock();http.Error(w,"Session limit reached",503);return};delete(sessions,token);sessions[newToken]=dashSession{now.Add(8*time.Hour)};mu.Unlock()
    http.SetCookie(w,&http.Cookie{Name:"maincreate_builder",Value:newToken,Path:"/",Secure:true,HttpOnly:true,SameSite:http.SameSiteStrictMode,MaxAge:28800});http.Redirect(w,r,"/",303);return
   }
   if !ok{if strings.HasPrefix(r.URL.Path,"/api/"){http.Error(w,"Sign in required",401)}else{http.Redirect(w,r,"/login",303)};return}
-  if r.Method!="GET"&&r.Method!="HEAD"&&r.Header.Get("Origin")!="https://"+r.Host{http.Error(w,"Origin rejected",403);return}
+  if r.Method!="GET"&&r.Method!="HEAD"&&!dashboardOriginOK(r){http.Error(w,"Origin rejected",403);return}
   if r.URL.Path=="/logout"&&r.Method=="POST"{mu.Lock();delete(sessions,token);mu.Unlock();http.SetCookie(w,&http.Cookie{Name:"maincreate_builder",Path:"/",Secure:true,HttpOnly:true,SameSite:http.SameSiteStrictMode,MaxAge:-1});http.Redirect(w,r,"/login",303);return}
   next.ServeHTTP(w,r)
  })
 }
-func renderDashboardLogin(w http.ResponseWriter,msg string){w.Header().Set("Content-Type","text/html; charset=utf-8");_,_=w.Write([]byte(loginHTML));if msg!=""{_,_=w.Write([]byte("<p role='alert'>Invalid username or password.</p>"))}}
-const loginHTML=`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MainCreate Builder Sign In</title><style>:root{color-scheme:light dark}body{font:16px system-ui;max-width:390px;margin:12vh auto;padding:24px}h1{font-size:25px}label,input,button{display:block;width:100%;box-sizing:border-box}label{margin-top:18px}input,button{padding:12px;margin-top:6px;border:1px solid #888;border-radius:8px;font:inherit}button{margin-top:24px;background:#27889a;color:white;border:0}small{opacity:.7}</style><h1>Main{Create} · Builder</h1><p>Sign in with your Linux account.</p><form action="/login" method="post"><label for="u">Username</label><input id="u" name="username" autocomplete="username" required><label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required><button>Sign in</button></form><small>Credentials are verified locally on this builder.</small>`
+func renderDashboardLogin(w http.ResponseWriter,msg string){
+ nonce:=loginNonce(w);if nonce==""{http.Error(w,"Login unavailable",503);return}
+ w.Header().Set("Content-Type","text/html; charset=utf-8")
+ if msg!=""{w.WriteHeader(401)}
+ _,_=w.Write([]byte(strings.Replace(loginHTML,"{{CSRF}}",nonce,1)))
+ if msg!=""{_,_=w.Write([]byte("<p role='alert'>Invalid username or password.</p>"))}
+}
+const loginHTML=`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MainCreate Builder Sign In</title><style>:root{color-scheme:light dark}body{font:16px system-ui;max-width:390px;margin:12vh auto;padding:24px}h1{font-size:25px}label,input,button{display:block;width:100%;box-sizing:border-box}label{margin-top:18px}input,button{padding:12px;margin-top:6px;border:1px solid #888;border-radius:8px;font:inherit}button{margin-top:24px;background:#27889a;color:white;border:0}small{opacity:.7}</style><h1>Main{Create} · Builder</h1><p>Sign in with your Linux account.</p><form action="/login" method="post"><input type="hidden" name="csrf" value="{{CSRF}}"><label for="u">Username</label><input id="u" name="username" autocomplete="username" required><label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required><button>Sign in</button></form><small>Credentials are verified locally on this builder.</small>`
