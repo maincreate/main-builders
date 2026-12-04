@@ -45,6 +45,7 @@ type cameraInfo struct {
  ID string `json:"id"`
  Backend string `json:"backend"`
  Name string `json:"name"`
+ Autofocus *bool `json:"autofocus,omitempty"`
 }
 func validCameraID(id string) bool { return cameraIDPattern.MatchString(id) }
 
@@ -54,7 +55,16 @@ const depthaiCameraScript = depthaiExposureScript + `
 import sys, json
 import depthai as dai
 if sys.argv[1] == "discover":
-    print(json.dumps([{"id":"depthai:"+d.deviceId,"backend":"depthai","name":str(d.name)} for d in dai.Device.getAllAvailableDevices()]))
+    result=[]
+    for d in dai.Device.getAllAvailableDevices():
+        item={"id":"depthai:"+d.deviceId,"backend":"depthai","name":str(d.name)}
+        try:
+            with dai.Device(d) as device:
+                item["autofocus"]=autofocus_supported(device)
+        except Exception:
+            pass
+        result.append(item)
+    print(json.dumps(result))
 else:
     import cv2
     import time
@@ -71,16 +81,19 @@ else:
             pipeline.start()
             control = dai.CameraControl()
             apply_exposure(control, settings)
+            supported=autofocus_supported(device)
+            apply_focus(control,settings,supported)
             control_queue.send(control)
-            for _ in range(15):
+            for _ in range(30):
                 queue.get()
             for i in range(count):
-                frame = queue.get().getCvFrame()
+                packet = queue.get()
+                frame = packet.getCvFrame()
                 if not cv2.imwrite(directory+"/frame-%02d.jpg"%i, frame):
                     raise RuntimeError("Image write failed")
                 if i+1 < count:
                     time.sleep(1)
-            print(json.dumps({"usb_speed":str(device.getUsbSpeed())}))
+            print(json.dumps({"usb_speed":str(device.getUsbSpeed()),"autofocus_supported":supported,"lens_position":packet.getLensPosition(),"settings":settings}))
 `
 
 func cameraCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
@@ -102,7 +115,7 @@ func discoverCameras() ([]cameraInfo,error) {
   driver,err:=filepath.EvalSymlinks(filepath.Join(entry,"device","driver"))
   if err!=nil||filepath.Base(driver)!="uvcvideo"{continue}
   name,_:=os.ReadFile(filepath.Join(entry,"name"))
-  result=append(result,cameraInfo{id,"uvc",strings.TrimSpace(string(name))})
+  result=append(result,cameraInfo{ID:id,Backend:"uvc",Name:strings.TrimSpace(string(name))})
  }
  if _,err:=os.Stat(cameraPython);err==nil {
   ctx,cancel:=context.WithTimeout(context.Background(),15*time.Second)
@@ -121,7 +134,7 @@ func captureCamera(c config,jobID,id string,count int)(string,error){
  // Recording takes precedence over a browser preview.
  cameraView.Lock();if cameraView.mode=="preview"&&cameraView.cancel!=nil{cameraView.cancel()};cameraView.Unlock()
  cameraLock.Lock();defer cameraLock.Unlock()
- cameraView.Lock();cameraView.mode="recording";cameraView.id=id;cameraView.frame=nil;cameraView.Unlock()
+ cameraView.Lock();cameraView.mode="recording";cameraView.id=id;cameraView.frame=nil;cameraView.frameExpires=time.Time{};cameraView.Unlock()
  defer func(){cameraView.Lock();cameraView.mode="";cameraView.Unlock()}()
  // Confirm the selected ID is currently attached; no arbitrary paths/URLs.
  cameras,err:=discoverCameras()
