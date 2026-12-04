@@ -64,7 +64,7 @@ if sys.argv[1] == "discover":
         except Exception:
             pass
         result.append(item)
-    print(json.dumps(result))
+    print("MAINCREATE_JSON:"+json.dumps(result),flush=True)
 else:
     import cv2
     import time
@@ -81,6 +81,7 @@ else:
             pipeline.start()
             control = dai.CameraControl()
             apply_exposure(control, settings)
+            apply_white_balance(control, settings)
             supported=autofocus_supported(device)
             apply_focus(control,settings,supported)
             control_queue.send(control)
@@ -93,9 +94,16 @@ else:
                     raise RuntimeError("Image write failed")
                 if i+1 < count:
                     time.sleep(1)
-            print(json.dumps({"usb_speed":str(device.getUsbSpeed()),"autofocus_supported":supported,"lens_position":packet.getLensPosition(),"settings":settings}))
+            print("MAINCREATE_JSON:"+json.dumps({"usb_speed":str(device.getUsbSpeed()),"autofocus_supported":supported,"lens_position":packet.getLensPosition(),"white_balance_k":packet.getColorTemperature(),"settings":settings}),flush=True)
 `
 
+// SDK diagnostics may be printed on stdout. Only accept the explicitly tagged result.
+func cameraResult(data []byte)([]byte,error){
+ for _,line:=range strings.Split(string(data),"\n"){
+  if strings.HasPrefix(line,"MAINCREATE_JSON:"){raw:=[]byte(strings.TrimPrefix(line,"MAINCREATE_JSON:"));if json.Valid(raw){return raw,nil}}
+ }
+ return nil,errors.New("DepthAI did not return a valid structured result")
+}
 func cameraCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
  cmd := exec.CommandContext(ctx,path,args...)
  cmd.Env=[]string{"PATH=/usr/bin:/bin","LANG=C.UTF-8","HOME=/var/lib/maincreate","PYTHONNOUSERSITE=1"}
@@ -123,7 +131,7 @@ func discoverCameras() ([]cameraInfo,error) {
   data,err:=cameraCommand(ctx,cameraPython,"-I","-c",depthaiCameraScript,"discover").Output()
   if err!=nil{return result,fmt.Errorf("DepthAI discovery failed: %w",err)}
   var cameras []cameraInfo
-  if err=json.Unmarshal(data,&cameras);err!=nil{return result,err}
+  data,err=cameraResult(data);if err!=nil{return result,err};if err=json.Unmarshal(data,&cameras);err!=nil{return result,err}
   for _,c:=range cameras{if validCameraID(c.ID)&&c.Backend=="depthai"{result=append(result,c)}}
  }
  return result,nil
@@ -131,17 +139,19 @@ func discoverCameras() ([]cameraInfo,error) {
 
 func captureCamera(c config,jobID,id string,count int)(string,error){
  if !validCameraID(id)||count<1||count>30{return "",errors.New("invalid camera ID or frame count")}
- // Recording takes precedence over a browser preview.
- cameraView.Lock();if cameraView.mode=="preview"&&cameraView.cancel!=nil{cameraView.cancel()};cameraView.Unlock()
- cameraLock.Lock();defer cameraLock.Unlock()
- cameraView.Lock();cameraView.mode="recording";cameraView.id=id;cameraView.frame=nil;cameraView.frameExpires=time.Time{};cameraView.Unlock()
- defer func(){cameraView.Lock();cameraView.mode="";cameraView.Unlock()}()
+ // Reuse a live session instead of tearing down a camera already in use.
+ if !cameraLock.TryLock(){
+  return captureSharedCamera(c,jobID,id,count)
+ }
+ defer cameraLock.Unlock()
+ cameraView.Lock();cameraView.generation=0;cameraView.mode="recording";cameraView.id=id;cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{};cameraView.Unlock()
+ defer func(){cameraView.Lock();cameraView.mode="";cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.Unlock()}()
  // Confirm the selected ID is currently attached; no arbitrary paths/URLs.
  cameras,err:=discoverCameras()
  if err!=nil{return "",err}
  found:=false
  for _,cam:=range cameras{if cam.ID==id{found=true;break}}
- if !found{return "",errors.New("selected camera is not available")}
+ if !found{return "",errors.New("selected camera is not available")};cameraDiscoveryCache.Lock();cameraDiscoveryCache.cameras=cameras;cameraDiscoveryCache.at=time.Now();cameraDiscoveryCache.Unlock()
  dir,err:=os.MkdirTemp(dataDir,"camera-")
  if err!=nil{return "",err}
  defer os.RemoveAll(dir)
@@ -149,7 +159,7 @@ func captureCamera(c config,jobID,id string,count int)(string,error){
  defer cancel()
  started:=time.Now().UTC()
  stopFrames:=make(chan struct{});framesDone:=make(chan struct{})
- go func(){defer close(framesDone);ticker:=time.NewTicker(200*time.Millisecond);defer ticker.Stop();for{select{case <-stopFrames:return;case <-ticker.C:for i:=count-1;i>=0;i--{b,e:=os.ReadFile(filepath.Join(dir,fmt.Sprintf("frame-%02d.jpg",i)));if e==nil&&len(b)>4&&len(b)<4*1024*1024&&b[0]==255&&b[1]==216&&b[len(b)-2]==255&&b[len(b)-1]==217{cameraView.Lock();cameraView.frame=b;cameraView.Unlock();break}}}}}()
+ go func(){defer close(framesDone);ticker:=time.NewTicker(200*time.Millisecond);defer ticker.Stop();for{select{case <-stopFrames:return;case <-ticker.C:for i:=count-1;i>=0;i--{b,e:=os.ReadFile(filepath.Join(dir,fmt.Sprintf("frame-%02d.jpg",i)));if e==nil&&len(b)>4&&len(b)<4*1024*1024&&b[0]==255&&b[1]==216&&b[len(b)-2]==255&&b[len(b)-1]==217{cameraView.Lock();if cameraView.generation!=uint64(i+1){cameraView.frame=b;cameraView.frameAt=time.Now();cameraView.generation=uint64(i+1)};cameraView.Unlock();break}}}}}()
  defer func(){close(stopFrames);<-framesDone}()
  var metadata []byte
  if strings.HasPrefix(id,"depthai:"){
@@ -174,16 +184,47 @@ func captureCamera(c config,jobID,id string,count int)(string,error){
   if err=uploadFabricAsset(c,jobID,name,"image/jpeg",data);err!=nil{return "",err}
  }
  report:=map[string]any{"camera_id":id,"frame_count":count,"started_at":started,"finished_at":time.Now().UTC()}
- if json.Valid(metadata){report["backend_metadata"]=json.RawMessage(metadata)}
+ if len(metadata)>0{raw,e:=cameraResult(metadata);if e!=nil{return "",e};report["backend_metadata"]=json.RawMessage(raw)}
  payload,err:=json.Marshal(report)
  if err!=nil{return "",err}
  if err=uploadFabricAsset(c,jobID,"camera-report.json","application/json",payload);err!=nil{return "",err}
  return fmt.Sprintf("Captured %d JPEG frame(s)",count),nil
 }
 
+func captureSharedCamera(c config,jobID,id string,count int)(string,error){
+ started:=time.Now().UTC()
+ var last time.Time
+ var lens,wb *int
+ for i:=0;i<count;i++{
+  deadline:=time.Now().Add(15*time.Second)
+  var frame []byte
+  for time.Now().Before(deadline){
+   cameraView.Lock()
+   active:=cameraView.mode!=""&&cameraView.id==id
+   if active&&cameraView.frameAt.After(started)&&cameraView.frameAt.After(last)&&len(cameraView.frame)>4{
+    frame=append([]byte(nil),cameraView.frame...);last=cameraView.frameAt;lens=cameraView.lensPosition;wb=cameraView.whiteBalance
+   }
+   cameraView.Unlock()
+   if len(frame)>0{break}
+   if !active{return "",errors.New("Camera busy or existing session ended; retry capture")}
+   time.Sleep(100*time.Millisecond)
+  }
+  if len(frame)==0{return "",errors.New("Timed out waiting for fresh camera frame")}
+  if e:=uploadFabricAsset(c,jobID,fmt.Sprintf("frame-%02d.jpg",i),"image/jpeg",frame);e!=nil{return "",e}
+  if i+1<count{time.Sleep(time.Second)}
+ }
+ report:=map[string]any{"camera_id":id,"frame_count":count,"started_at":started,"finished_at":time.Now().UTC(),"source":"shared_session","backend_metadata":map[string]any{"lens_position":lens,"white_balance_k":wb}}
+ payload,e:=json.Marshal(report);if e!=nil{return "",e};if e=uploadFabricAsset(c,jobID,"camera-report.json","application/json",payload);e!=nil{return "",e}
+ return fmt.Sprintf("Captured %d JPEG frame(s) from existing session",count),nil
+}
 func reportCameras(c config,jobID string)(string,error){
- cameras,err:=discoverCameras()
- if err!=nil{return "",err}
+ var cameras []cameraInfo
+ if cameraLock.TryLock(){
+  var err error;cameras,err=discoverCameras();cameraLock.Unlock();if err!=nil{return "",err}
+ }else{
+  cameraDiscoveryCache.Lock();cameras=append([]cameraInfo(nil),cameraDiscoveryCache.cameras...);cameraDiscoveryCache.Unlock()
+  if len(cameras)==0{return "",errors.New("Camera busy; no cached discovery available")}
+ }
  data,err:=json.Marshal(cameras)
  if err!=nil{return "",err}
  if err=uploadFabricAsset(c,jobID,"cameras.json","application/json",data);err!=nil{return "",err}
