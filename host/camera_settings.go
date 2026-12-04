@@ -1,9 +1,9 @@
 package main
 import("encoding/json";"errors";"net/http";"os";"path/filepath";"strings";"sync";"strconv")
-type cameraSettings struct{Mode string `json:"mode"`;Exposure int `json:"exposure_us"`;ISO int `json:"iso"`;Compensation int `json:"compensation"`}
+type cameraSettings struct{Mode string `json:"mode"`;Exposure int `json:"exposure_us"`;ISO int `json:"iso"`;Compensation int `json:"compensation"`;Focus *int `json:"focus,omitempty"`;Autofocus int64 `json:"autofocus,omitempty"`}
 var cameraSettingsMu sync.Mutex
-func defaultCameraSettings()cameraSettings{return cameraSettings{"auto",2500,100,0}}
-func validCameraSettings(s cameraSettings)bool{return (s.Mode=="auto"||s.Mode=="manual")&&s.Exposure>=100&&s.Exposure<=33000&&s.ISO>=100&&s.ISO<=1600&&s.Compensation>=-9&&s.Compensation<=9}
+func defaultCameraSettings()cameraSettings{return cameraSettings{Mode:"auto",Exposure:2500,ISO:100}}
+func validCameraSettings(s cameraSettings)bool{return (s.Mode=="auto"||s.Mode=="manual")&&s.Exposure>=100&&s.Exposure<=33000&&s.ISO>=100&&s.ISO<=1600&&s.Compensation>=-9&&s.Compensation<=9&&(s.Focus==nil||(*s.Focus>=0&&*s.Focus<=255))&&s.Autofocus>=0}
 func cameraSettingsPath(id string)string{return filepath.Join(dataDir,"camera-settings-"+strings.ReplaceAll(id,":","-")+".json")}
 func readCameraSettings(id string)(cameraSettings,error){
  s:=defaultCameraSettings();if !validCameraID(id)||!strings.HasPrefix(id,"depthai:"){return s,errors.New("Exposure controls currently support DepthAI cameras only")}
@@ -18,16 +18,25 @@ func writeCameraSettings(id string,s cameraSettings)error{
 func cameraSettingsJSON(id string)(string,error){s,e:=readCameraSettings(id);if e!=nil{return "",e};b,e:=json.Marshal(s);return string(b),e}
 func dashCameraSettings(w http.ResponseWriter,r *http.Request){
  id:=r.URL.Query().Get("id")
- if r.Method=="POST"{if r.Header.Get("X-MainCreate-Preview")!="1"{http.Error(w,"Invalid request",403);return};var s cameraSettings;r.Body=http.MaxBytesReader(w,r.Body,2048);d:=json.NewDecoder(r.Body);d.DisallowUnknownFields();if e:=d.Decode(&s);e!=nil||!validCameraSettings(s){http.Error(w,"Invalid settings",400);return};if e:=writeCameraSettings(id,s);e!=nil{http.Error(w,e.Error(),400);return}
+ if r.Method=="POST"{if r.Header.Get("X-MainCreate-Preview")!="1"{http.Error(w,"Invalid request",403);return};s,_:=readCameraSettings(id);r.Body=http.MaxBytesReader(w,r.Body,2048);d:=json.NewDecoder(r.Body);d.DisallowUnknownFields();if e:=d.Decode(&s);e!=nil||!validCameraSettings(s){http.Error(w,"Invalid settings",400);return};if e:=writeCameraSettings(id,s);e!=nil{http.Error(w,e.Error(),400);return}
  }else if r.Method!="GET"{http.Error(w,"Method not allowed",405);return}
  s,e:=readCameraSettings(id);if e!=nil{http.Error(w,e.Error(),400);return};dashJSON(w,s)
 }
 func remoteCameraSettings(c config,j fabricJob,write bool)(string,error){
  id:=j.Parameters.CameraID
- if write{exp,e:=strconv.Atoi(j.Parameters.Exposure);if e!=nil{return "",e};iso,e:=strconv.Atoi(j.Parameters.ISO);if e!=nil{return "",e};comp,e:=strconv.Atoi(j.Parameters.Compensation);if e!=nil{return "",e};if e=writeCameraSettings(id,cameraSettings{j.Parameters.Mode,exp,iso,comp});e!=nil{return "",e}}
+ if write{exp,e:=strconv.Atoi(j.Parameters.Exposure);if e!=nil{return "",e};iso,e:=strconv.Atoi(j.Parameters.ISO);if e!=nil{return "",e};comp,e:=strconv.Atoi(j.Parameters.Compensation);if e!=nil{return "",e};s,e:=readCameraSettings(id);if e!=nil{return "",e};s.Mode=j.Parameters.Mode;s.Exposure=exp;s.ISO=iso;s.Compensation=comp;if e=writeCameraSettings(id,s);e!=nil{return "",e}}
  s,e:=cameraSettingsJSON(id);if e!=nil{return "",e};if e=uploadFabricAsset(c,j.ID,"camera-settings.json","application/json",[]byte(s));e!=nil{return "",e};return s,nil
 }
 const depthaiExposureScript=`
+def autofocus_supported(device):
+    return any(c.socket == dai.CameraBoardSocket.CAM_A and c.hasAutofocus for c in device.getConnectedCameraFeatures())
+def apply_focus(control, settings, supported):
+    if not supported: return
+    if settings.get("focus") is not None:
+        control.setManualFocus(settings["focus"])
+    else:
+        control.setAutoFocusMode(dai.CameraControl.AutoFocusMode.AUTO)
+        control.setAutoFocusTrigger()
 def apply_exposure(control, settings):
     if settings["mode"] == "manual":
         control.setManualExposure(settings["exposure_us"], settings["iso"])
