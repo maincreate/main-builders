@@ -43,7 +43,7 @@ func dashJobStart(j fabricJob) func(bool){
  dashboardState.Unlock()
  return func(ok bool){
   dashboardState.Lock();defer dashboardState.Unlock()
-  item["finished"]=time.Now().UTC();item["result"]="failed";if ok{item["result"]="completed"}
+  item["started"]=started.Format(time.RFC3339Nano);item["finished"]=time.Now().UTC();item["result"]="failed";if ok{item["result"]="completed"}
   dashboardState.active=nil
   dashboardState.history=append([]map[string]any{item},dashboardState.history...)
   pruneDashboardHistory()
@@ -56,7 +56,7 @@ func pruneDashboardHistory(){
  out:=[]map[string]any{}
  for _,item:=range dashboardState.history{
   t,e:=time.Parse(time.RFC3339Nano,fmt.Sprint(item["started"]));if e==nil&&time.Since(t)<7*24*time.Hour&&len(out)<2000{out=append(out,item)}
-  if t,ok:=item["started"].(time.Time);ok&&time.Since(t)<7*24*time.Hour&&len(out)<2000{out=append(out,item)}
+  
  }
  dashboardState.history=out
 }
