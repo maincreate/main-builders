@@ -26,20 +26,64 @@ var dashboardHealth struct{sync.Mutex; status,address,message string}
 func setDashboardHealth(status,address,message string){dashboardHealth.Lock();defer dashboardHealth.Unlock();dashboardHealth.status=status;dashboardHealth.address=address;dashboardHealth.message=message}
 func dashboardReport()map[string]string{dashboardHealth.Lock();defer dashboardHealth.Unlock();return map[string]string{"status":dashboardHealth.status,"address":dashboardHealth.address,"error":dashboardHealth.message}}
 var accountPattern=regexp.MustCompile("^[a-zA-Z_][a-zA-Z0-9_.-]{0,63}$")
-// Authenticate using the system PAM su stack, dropping to an unprivileged caller
-// first so root's pam_rootok shortcut cannot bypass the password. A fixed command
-// runs only after PAM account and authentication checks. Never pass a password
-// as an argument, environment variable or log message.
+// Use the system libpam directly from the fixed system interpreter. The
+// password is supplied via stdin, never via argv or environment.
 func authenticateLinux(ctx context.Context,name,password string)bool{
  if !accountPattern.MatchString(name)||len(password)==0||len(password)>1024||strings.ContainsAny(password,"\x00\r\n"){return false}
  u,e:=user.Lookup(name);if e!=nil{return false};uid,e:=strconv.Atoi(u.Uid);if e!=nil||uid<1000||uid>=65534{return false}
  ctx,cancel:=context.WithTimeout(ctx,8*time.Second);defer cancel()
- // runuser is root-only; setpriv drops privileges before invoking su.
- // su reads from stdin when no controlling terminal is present.
- cmd:=exec.CommandContext(ctx,"/usr/bin/setpriv","--reuid=65534","--regid=65534","--clear-groups","/usr/bin/su","-s","/bin/sh","-c","/bin/true","--",name)
- cmd.Env=[]string{"PATH=/usr/bin:/bin","LANG=C","HOME=/nonexistent"};cmd.Stdin=strings.NewReader(password+"\n")
+ cmd:=exec.CommandContext(ctx,"/usr/bin/python3","-I","-c",pamDashboardScript,name)
+ cmd.Env=[]string{"PATH=/usr/bin:/bin","LANG=C","HOME=/nonexistent"};cmd.Stdin=strings.NewReader(password)
  return cmd.Run()==nil
 }
+const pamDashboardScript=`
+import ctypes as c, sys
+pam=c.CDLL("libpam.so.0")
+libc=c.CDLL("libc.so.6")
+libc.calloc.argtypes=[c.c_size_t,c.c_size_t]
+libc.calloc.restype=c.c_void_p
+libc.strdup.argtypes=[c.c_char_p]
+libc.strdup.restype=c.c_void_p
+libc.free.argtypes=[c.c_void_p]
+class Message(c.Structure):
+    _fields_=[("style",c.c_int),("msg",c.c_char_p)]
+class Response(c.Structure):
+    _fields_=[("resp",c.c_void_p),("retcode",c.c_int)]
+Conv=c.CFUNCTYPE(c.c_int,c.c_int,c.POINTER(c.POINTER(Message)),c.POINTER(c.POINTER(Response)),c.c_void_p)
+name=sys.argv[1].encode()
+password=sys.stdin.buffer.read(4097)
+if not password or len(password)>4096: sys.exit(1)
+@Conv
+def conversation(n,m,out,appdata):
+    if n<1 or n>32: return 19
+    raw=libc.calloc(n,c.sizeof(Response))
+    if not raw: return 5
+    responses=c.cast(raw,c.POINTER(Response))
+    for i in range(n):
+        style=m[i].contents.style
+        if style in (1,2):
+            responses[i].resp=libc.strdup(password if style==1 else name)
+            if responses[i].resp: continue
+        elif style in (3,4): continue
+        for j in range(i): libc.free(responses[j].resp)
+        libc.free(raw)
+        return 19
+    out[0]=responses
+    return 0
+class PamConv(c.Structure):
+    _fields_=[("conv",Conv),("data",c.c_void_p)]
+conv=PamConv(conversation,None)
+handle=c.c_void_p()
+pam.pam_start.argtypes=[c.c_char_p,c.c_char_p,c.POINTER(PamConv),c.POINTER(c.c_void_p)]
+for f in (pam.pam_authenticate,pam.pam_acct_mgmt,pam.pam_end): f.argtypes=[c.c_void_p,c.c_int]
+# Debian's login PAM policy checks credentials and account validity.
+rc=pam.pam_start(b"login",name,c.byref(conv),c.byref(handle))
+if rc==0:
+    rc=pam.pam_authenticate(handle,0)
+    if rc==0: rc=pam.pam_acct_mgmt(handle,0)
+    pam.pam_end(handle,rc)
+sys.exit(0 if rc==0 else 1)
+`
 func dashboardTLS()(tls.Certificate,error){
  certPath:=filepath.Join(dataDir,"dashboard-cert.pem");keyPath:=filepath.Join(dataDir,"dashboard-tls-key.pem")
  if pair,e:=tls.LoadX509KeyPair(certPath,keyPath);e==nil&&len(pair.Certificate)>0{if c,e:=x509.ParseCertificate(pair.Certificate[0]);e==nil&&time.Until(c.NotAfter)>24*time.Hour{return pair,nil}}
