@@ -1,9 +1,9 @@
 package main
 import("encoding/json";"errors";"net/http";"os";"path/filepath";"strings";"sync";"strconv")
-type cameraSettings struct{Mode string `json:"mode"`;Exposure int `json:"exposure_us"`;ISO int `json:"iso"`;Compensation int `json:"compensation"`;Focus *int `json:"focus,omitempty"`;Autofocus int64 `json:"autofocus,omitempty"`}
+type cameraSettings struct{Mode string `json:"mode"`;Exposure int `json:"exposure_us"`;ISO int `json:"iso"`;Compensation int `json:"compensation"`;Focus *int `json:"focus,omitempty"`;Autofocus int64 `json:"autofocus,omitempty"`;WhiteBalance *int `json:"white_balance_k,omitempty"`}
 var cameraSettingsMu sync.Mutex
 func defaultCameraSettings()cameraSettings{return cameraSettings{Mode:"auto",Exposure:2500,ISO:100}}
-func validCameraSettings(s cameraSettings)bool{return (s.Mode=="auto"||s.Mode=="manual")&&s.Exposure>=100&&s.Exposure<=33000&&s.ISO>=100&&s.ISO<=1600&&s.Compensation>=-9&&s.Compensation<=9&&(s.Focus==nil||(*s.Focus>=0&&*s.Focus<=255))&&s.Autofocus>=0}
+func validCameraSettings(s cameraSettings)bool{return (s.Mode=="auto"||s.Mode=="manual")&&s.Exposure>=100&&s.Exposure<=33000&&s.ISO>=100&&s.ISO<=1600&&s.Compensation>=-9&&s.Compensation<=9&&(s.Focus==nil||(*s.Focus>=0&&*s.Focus<=255))&&s.Autofocus>=0&&(s.WhiteBalance==nil||(*s.WhiteBalance>=1000&&*s.WhiteBalance<=12000))}
 func cameraSettingsPath(id string)string{return filepath.Join(dataDir,"camera-settings-"+strings.ReplaceAll(id,":","-")+".json")}
 func readCameraSettings(id string)(cameraSettings,error){
  s:=defaultCameraSettings();if !validCameraID(id)||!strings.HasPrefix(id,"depthai:"){return s,errors.New("Exposure controls currently support DepthAI cameras only")}
@@ -37,6 +37,11 @@ def apply_focus(control, settings, supported):
     else:
         control.setAutoFocusMode(dai.CameraControl.AutoFocusMode.AUTO)
         control.setAutoFocusTrigger()
+def apply_white_balance(control, settings):
+    if settings.get("white_balance_k") is not None:
+        control.setManualWhiteBalance(settings["white_balance_k"])
+    else:
+        control.setAutoWhiteBalanceMode(dai.CameraControl.AutoWhiteBalanceMode.AUTO)
 def apply_exposure(control, settings):
     if settings["mode"] == "manual":
         control.setManualExposure(settings["exposure_us"], settings["iso"])
