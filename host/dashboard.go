@@ -31,6 +31,7 @@ var cameraView struct {
  mode string
  cancel context.CancelFunc
  generation uint64
+ frameExpires time.Time
 }
 func dashHeartbeat(){dashboardState.Lock();dashboardState.heartbeat=time.Now();dashboardState.Unlock()}
 func dashJobStart(j fabricJob) func(bool){
@@ -97,6 +98,7 @@ func dashCameras(w http.ResponseWriter,r *http.Request){
 }
 func dashFrame(w http.ResponseWriter,r *http.Request){
  cameraView.Lock();defer cameraView.Unlock()
+ if !cameraView.frameExpires.IsZero()&&time.Now().After(cameraView.frameExpires){cameraView.frame=nil;cameraView.frameExpires=time.Time{}}
  if len(cameraView.frame)==0{http.Error(w,"No frame yet",404);return}
  w.Header().Set("Content-Type","image/jpeg");_,_=w.Write(cameraView.frame)
 }
@@ -110,10 +112,10 @@ func dashCameraControl(w http.ResponseWriter,r *http.Request){
  if e!=nil||!found{cameraLock.Unlock();http.Error(w,"Camera unavailable",503);return}
  duration:=5*time.Minute;if action=="snapshot"{duration=45*time.Second}
  ctx,cancel:=context.WithTimeout(context.Background(),duration)
- cameraView.Lock();cameraView.mode="preview";cameraView.id=id;cameraView.frame=nil;cameraView.cancel=cancel;cameraView.Unlock()
+ cameraView.Lock();cameraView.mode="preview";cameraView.id=id;cameraView.frame=nil;cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;cameraView.Unlock()
  go func(){
   defer cameraLock.Unlock();defer cancel()
-  defer func(){cameraView.Lock();cameraView.mode="";cameraView.cancel=nil;cameraView.Unlock()}()
+  defer func(){cameraView.Lock();cameraView.mode="";cameraView.cancel=nil;if action=="live"{cameraView.frame=nil;cameraView.frameExpires=time.Time{}}else if len(cameraView.frame)>0{cameraView.frameExpires=time.Now().Add(5*time.Minute)};cameraView.Unlock()}()
   if e:=runPreview(ctx,id,action=="snapshot");e!=nil&&ctx.Err()==nil{log.Printf("camera preview: %v",e)}
  }()
  dashJSON(w,map[string]bool{"ok":true})
