@@ -23,8 +23,8 @@ import (
  "time"
 )
 
-const version="0.8.16"
-var nativeFabricCapabilities=[]string{"host.snapshot","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash"}
+const version="0.8.17"
+var nativeFabricCapabilities=[]string{"host.snapshot","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","sdk.camera.install"}
 var dataDir=getenv("MAIN_HOST_DATA_DIR","/var/lib/maincreate")
 var configPath=filepath.Join(dataDir,"host.json")
 var httpClient=&http.Client{Timeout:35*time.Second}
@@ -112,6 +112,7 @@ func report(c config,id string,ok bool,message string)error{
  return post(c.Controller,"/api/agent/actions/complete",c.Token,map[string]any{"id":c.ID,"action_id":id,"success":ok,"message":message},nil)
 }
 func run()error{
+ stopDashboard:=startDashboard();defer stopDashboard()
  if _,e:=load();e!=nil{log.Print("Unpaired; waiting for controller enrollment")}
  sig:=make(chan os.Signal,1);signal.Notify(sig,syscall.SIGTERM,syscall.SIGINT);stopAdvertising:=advertise();defer stopAdvertising()
  tick:=time.NewTicker(10*time.Second);defer tick.Stop()
@@ -126,7 +127,7 @@ func run()error{
    if time.Since(lastInventory)>2*time.Minute{
     e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"fabricCapabilities":nativeFabricCapabilities,"packages":packages()},nil);lastInventory=time.Now()
    }else{e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"fabricCapabilities":nativeFabricCapabilities},nil)}
-   if e!=nil{log.Printf("heartbeat: %v",e)};lastHeartbeat=time.Now()
+   if e!=nil{log.Printf("heartbeat: %v",e)}else{dashHeartbeat()};lastHeartbeat=time.Now()
   }
   // Read-only discovery occurs on startup and every minute. An unreadable
   // sysfs is NOT an empty inventory: preserve the previous observations.
@@ -315,7 +316,7 @@ func main(){
 // filters by declared capabilities, so this process never claims firmware or
 // installer jobs that need their own reviewed adapters.
 type fabricStep struct{ Capability string }
-type fabricJob struct{ ID string; Parameters struct{Version string;Port string;ExpectedMAC string `json:"expected_mac"`;SourceJobID string `json:"source_job_id"`;BackupJobID string `json:"backup_job_id"`;SecurityJobID string `json:"security_job_id"`}; Steps []fabricStep }
+type fabricJob struct{ ID string; Parameters struct{Backend string;CameraID string `json:"camera_id"`;FrameCount string `json:"frame_count"`;Version string;Port string;ExpectedMAC string `json:"expected_mac"`;SourceJobID string `json:"source_job_id"`;BackupJobID string `json:"backup_job_id"`;SecurityJobID string `json:"security_job_id"`}; Steps []fabricStep }
 
 func hostSnapshot(c config)([]byte,error){
  if runtime.GOOS!="linux"{return nil,errors.New("host snapshot requires Linux")}
@@ -367,6 +368,7 @@ func uploadFabricAsset(c config,jobID,name,mime string,payload []byte)error{
 func executeFabricJob(c config,job fabricJob)error{
  if job.ID==""||len(job.Steps)==0||len(job.Steps)>8{return errors.New("invalid claimed Fabric job")}
  statuses:=make([]map[string]string,0,len(job.Steps));failed:=false
+ finishDashboard:=dashJobStart(job);defer func(){finishDashboard(!failed)}()
  logLines:=[]string{}
  for _,step:=range job.Steps{
   status:="completed"
@@ -374,6 +376,16 @@ func executeFabricJob(c config,job fabricJob)error{
    var err error
    var message string
    switch step.Capability{
+   case "sdk.camera.install":
+    message,err=installCameraDependencies(job.Parameters.Backend)
+   case "camera.discover":
+    message,err=reportCameras(c,job.ID)
+   case "camera.snapshot":
+    message,err=captureCamera(c,job.ID,job.Parameters.CameraID,1)
+   case "camera.observe":
+    var count int
+    count,err=strconv.Atoi(job.Parameters.FrameCount)
+    if err==nil{message,err=captureCamera(c,job.ID,job.Parameters.CameraID,count)}
    case "host.snapshot":
     var data []byte
     data,err=hostSnapshot(c)
