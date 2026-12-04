@@ -113,6 +113,11 @@ func discoverCameras() ([]cameraInfo,error) {
 
 func captureCamera(c config,jobID,id string,count int)(string,error){
  if !validCameraID(id)||count<1||count>30{return "",errors.New("invalid camera ID or frame count")}
+ // Recording takes precedence over a browser preview.
+ cameraView.Lock();if cameraView.mode=="preview"&&cameraView.cancel!=nil{cameraView.cancel()};cameraView.Unlock()
+ cameraLock.Lock();defer cameraLock.Unlock()
+ cameraView.Lock();cameraView.mode="recording";cameraView.id=id;cameraView.frame=nil;cameraView.Unlock()
+ defer func(){cameraView.Lock();cameraView.mode="";cameraView.Unlock()}()
  // Confirm the selected ID is currently attached; no arbitrary paths/URLs.
  cameras,err:=discoverCameras()
  if err!=nil{return "",err}
@@ -125,6 +130,9 @@ func captureCamera(c config,jobID,id string,count int)(string,error){
  ctx,cancel:=context.WithTimeout(context.Background(),time.Duration(45+count*3)*time.Second)
  defer cancel()
  started:=time.Now().UTC()
+ stopFrames:=make(chan struct{});framesDone:=make(chan struct{})
+ go func(){defer close(framesDone);ticker:=time.NewTicker(200*time.Millisecond);defer ticker.Stop();for{select{case <-stopFrames:return;case <-ticker.C:for i:=count-1;i>=0;i--{b,e:=os.ReadFile(filepath.Join(dir,fmt.Sprintf("frame-%02d.jpg",i)));if e==nil&&len(b)>4&&len(b)<4*1024*1024&&b[0]==255&&b[1]==216&&b[len(b)-2]==255&&b[len(b)-1]==217{cameraView.Lock();cameraView.frame=b;cameraView.Unlock();break}}}}}()
+ defer func(){close(stopFrames);<-framesDone}()
  var metadata []byte
  if strings.HasPrefix(id,"depthai:"){
   metadata,err=cameraCommand(ctx,cameraPython,"-I","-c",depthaiCameraScript,"capture",strings.TrimPrefix(id,"depthai:"),dir,fmt.Sprint(count)).Output()
@@ -143,6 +151,7 @@ func captureCamera(c config,jobID,id string,count int)(string,error){
   data,err:=os.ReadFile(path)
   if err!=nil{return "",err}
   if data[0]!=0xff||data[1]!=0xd8||data[len(data)-2]!=0xff||data[len(data)-1]!=0xd9{return "",errors.New("invalid JPEG frame")}
+  cameraView.Lock();cameraView.frame=data;cameraView.Unlock()
   if err=uploadFabricAsset(c,jobID,name,"image/jpeg",data);err!=nil{return "",err}
  }
  report:=map[string]any{"camera_id":id,"frame_count":count,"started_at":started,"finished_at":time.Now().UTC()}
