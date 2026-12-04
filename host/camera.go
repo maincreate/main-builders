@@ -50,7 +50,7 @@ func validCameraID(id string) bool { return cameraIDPattern.MatchString(id) }
 
 // The interpreter must be provisioned by an administrator in a root-owned
 // environment; never execute a user-writable virtualenv from the host service.
-const depthaiCameraScript = `
+const depthaiCameraScript = depthaiExposureScript + `
 import sys, json
 import depthai as dai
 if sys.argv[1] == "discover":
@@ -59,6 +59,7 @@ else:
     import cv2
     import time
     target, directory, count = sys.argv[2], sys.argv[3], int(sys.argv[4])
+    settings = json.loads(sys.argv[5])
     devices = [d for d in dai.Device.getAllAvailableDevices() if d.deviceId == target]
     if len(devices) != 1:
         raise RuntimeError("Selected DepthAI device unavailable")
@@ -66,7 +67,11 @@ else:
         with dai.Pipeline(device) as pipeline:
             camera = pipeline.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
             queue = camera.requestOutput((1280,720), type=dai.ImgFrame.Type.BGR888p, fps=10).createOutputQueue()
+            control_queue = camera.inputControl.createInputQueue()
             pipeline.start()
+            control = dai.CameraControl()
+            apply_exposure(control, settings)
+            control_queue.send(control)
             for _ in range(15):
                 queue.get()
             for i in range(count):
@@ -135,7 +140,8 @@ func captureCamera(c config,jobID,id string,count int)(string,error){
  defer func(){close(stopFrames);<-framesDone}()
  var metadata []byte
  if strings.HasPrefix(id,"depthai:"){
-  metadata,err=cameraCommand(ctx,cameraPython,"-I","-c",depthaiCameraScript,"capture",strings.TrimPrefix(id,"depthai:"),dir,fmt.Sprint(count)).Output()
+  settings,e:=cameraSettingsJSON(id);if e!=nil{return "",e}
+  metadata,err=cameraCommand(ctx,cameraPython,"-I","-c",depthaiCameraScript,"capture",strings.TrimPrefix(id,"depthai:"),dir,fmt.Sprint(count),settings).Output()
  }else{
   node:="/dev/"+strings.TrimPrefix(id,"uvc:")
   // The output path is private and fixed; input is a discovered local UVC node.
