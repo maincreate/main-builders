@@ -123,7 +123,7 @@ func runPreview(ctx context.Context,id string,single bool)error{
  path:=filepath.Join(dir,"frame.jpg")
  var cmd *exec.Cmd
  if strings.HasPrefix(id,"depthai:"){
-  cmd=cameraCommand(ctx,cameraPython,"-I","-c",depthaiPreviewScript,strings.TrimPrefix(id,"depthai:"),path)
+  cmd=cameraCommand(ctx,cameraPython,"-I","-c",depthaiPreviewScript,strings.TrimPrefix(id,"depthai:"),path,cameraSettingsPath(id))
  }else{
   args:=[]string{"-nostdin","-loglevel","error","-f","v4l2","-i","/dev/"+strings.TrimPrefix(id,"uvc:"),"-vf","fps=5,scale=1280:720:force_original_aspect_ratio=decrease","-q:v","4","-update","1","-atomic_writing","1","-y",path}
   cmd=cameraCommand(ctx,cameraFFmpeg,args...)
@@ -140,17 +140,30 @@ func runPreview(ctx context.Context,id string,single bool)error{
   }
  }}
 }
-const depthaiPreviewScript = `
-import sys, os, cv2, depthai as dai
-target,path=sys.argv[1:]
+const depthaiPreviewScript = depthaiExposureScript + `
+import sys, os, json, cv2, depthai as dai
+target,path,settings_path=sys.argv[1:]
+def settings():
+    try:
+        with open(settings_path) as f: return json.load(f)
+    except FileNotFoundError: return {"mode":"auto","exposure_us":2500,"iso":100,"compensation":0}
 devices=[d for d in dai.Device.getAllAvailableDevices() if d.deviceId==target]
 if len(devices)!=1: raise RuntimeError("Camera unavailable")
 with dai.Device(devices[0]) as device:
     with dai.Pipeline(device) as p:
-        q=p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A).requestOutput((1280,720),type=dai.ImgFrame.Type.BGR888p,fps=5).createOutputQueue()
+        camera=p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
+        q=camera.requestOutput((1280,720),type=dai.ImgFrame.Type.BGR888p,fps=5).createOutputQueue()
+        controls=camera.inputControl.createInputQueue()
         p.start()
-        for _ in range(5): q.get()
+        previous=None
         while True:
+            current=settings()
+            if current != previous:
+                control=dai.CameraControl()
+                apply_exposure(control,current)
+                controls.send(control)
+                previous=current
+                for _ in range(5): q.get()
             if cv2.imwrite(path+".tmp.jpg",q.get().getCvFrame()): os.replace(path+".tmp.jpg",path)
 `
 func startDashboard() func(){
@@ -163,7 +176,7 @@ func startDashboard() func(){
  listener,e:=net.Listen("tcp",addr);if e!=nil{setDashboardHealth("error",address,"Listener unavailable");log.Printf("dashboard listen: %v",e);return func(){}}
  mux:=http.NewServeMux()
  mux.HandleFunc("/",func(w http.ResponseWriter,r *http.Request){if r.URL.Path!="/"{http.NotFound(w,r);return};w.Header().Set("Content-Type","text/html; charset=utf-8");_,_=w.Write([]byte(dashboardHTML))})
- mux.HandleFunc("/api/status",dashStatus);mux.HandleFunc("/api/processes",dashProcesses);mux.HandleFunc("/api/history",dashHistory);mux.HandleFunc("/api/devices",dashDevices);mux.HandleFunc("/api/cameras",dashCameras);mux.HandleFunc("/api/frame",dashFrame);mux.HandleFunc("/api/camera",dashCameraControl)
+ mux.HandleFunc("/api/camera/settings",dashCameraSettings);mux.HandleFunc("/api/status",dashStatus);mux.HandleFunc("/api/processes",dashProcesses);mux.HandleFunc("/api/history",dashHistory);mux.HandleFunc("/api/devices",dashDevices);mux.HandleFunc("/api/cameras",dashCameras);mux.HandleFunc("/api/frame",dashFrame);mux.HandleFunc("/api/camera",dashCameraControl)
  server:=&http.Server{Addr:addr,ReadHeaderTimeout:5*time.Second,ReadTimeout:15*time.Second,WriteTimeout:30*time.Second,IdleTimeout:30*time.Second,TLSConfig:&tls.Config{MinVersion:tls.VersionTLS12,Certificates:[]tls.Certificate{cert}},Handler:dashboardAuth(mux,authenticateLinux)}
  setDashboardHealth("online",address,"")
  go func(){if e:=server.ServeTLS(listener,"","");e!=nil&&e!=http.ErrServerClosed{setDashboardHealth("error",address,"Web service stopped");log.Printf("dashboard: %v",e)}}()
