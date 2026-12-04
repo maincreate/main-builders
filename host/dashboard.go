@@ -24,6 +24,7 @@ var dashboardState struct {
  history []map[string]any
 }
 var cameraLock sync.Mutex
+var cameraDiscoveryCache struct{sync.Mutex; cameras []cameraInfo; at time.Time}
 var cameraView struct {
  sync.Mutex
  id string
@@ -105,7 +106,10 @@ func dashCameras(w http.ResponseWriter,r *http.Request){
  cameraView.Lock();mode,id:=cameraView.mode,cameraView.id;cameraView.Unlock()
  // Avoid SDK discovery while the device is booted and in use.
  if mode!=""{dashJSON(w,map[string]any{"mode":mode,"id":id});return}
- cams,e:=discoverCameras();msg:="";if e!=nil{msg=e.Error()}
+ cameraDiscoveryCache.Lock();defer cameraDiscoveryCache.Unlock()
+ if time.Since(cameraDiscoveryCache.at)<30*time.Second{dashJSON(w,map[string]any{"cameras":cameraDiscoveryCache.cameras,"mode":mode});return}
+ if !cameraLock.TryLock(){dashJSON(w,map[string]any{"mode":mode,"id":id});return};defer cameraLock.Unlock()
+ cams,e:=discoverCameras();msg:="";if e!=nil{msg=e.Error()}else{cameraDiscoveryCache.cameras=cams;cameraDiscoveryCache.at=time.Now()}
  dashJSON(w,map[string]any{"cameras":cams,"mode":mode,"error":msg})
 }
 func dashFrame(w http.ResponseWriter,r *http.Request){
@@ -169,15 +173,18 @@ with dai.Device(devices[0]) as device:
         q=camera.requestOutput((1280,720),type=dai.ImgFrame.Type.BGR888p,fps=5).createOutputQueue()
         controls=camera.inputControl.createInputQueue()
         p.start()
+        supported=autofocus_supported(device)
         previous=None
         while True:
             current=settings()
             if current != previous:
                 control=dai.CameraControl()
                 apply_exposure(control,current)
+                if previous is None or current.get("focus") != previous.get("focus") or current.get("autofocus") != previous.get("autofocus"):
+                    apply_focus(control,current,supported)
                 controls.send(control)
                 previous=current
-                for _ in range(5): q.get()
+                for _ in range(10 if previous.get("focus") is None and supported else 5): q.get()
             if cv2.imwrite(path+".tmp.jpg",q.get().getCvFrame()): os.replace(path+".tmp.jpg",path)
 `
 func startDashboard() func(){
