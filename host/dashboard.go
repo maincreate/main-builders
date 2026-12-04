@@ -29,6 +29,7 @@ var cameraView struct {
  sync.Mutex
  id string
  frame []byte
+ lensPosition *int
  mode string
  cancel context.CancelFunc
  generation uint64
@@ -105,7 +106,7 @@ func dashDevices(w http.ResponseWriter,r *http.Request){d,e:=scanUSBSerial();if 
 func dashCameras(w http.ResponseWriter,r *http.Request){
  cameraView.Lock();mode,id:=cameraView.mode,cameraView.id;cameraView.Unlock()
  // Avoid SDK discovery while the device is booted and in use.
- if mode!=""{dashJSON(w,map[string]any{"mode":mode,"id":id});return}
+ if mode!=""{cameraDiscoveryCache.Lock();cams:=cameraDiscoveryCache.cameras;cameraDiscoveryCache.Unlock();dashJSON(w,map[string]any{"mode":mode,"id":id,"cameras":cams});return}
  cameraDiscoveryCache.Lock();defer cameraDiscoveryCache.Unlock()
  if time.Since(cameraDiscoveryCache.at)<30*time.Second{dashJSON(w,map[string]any{"cameras":cameraDiscoveryCache.cameras,"mode":mode});return}
  if !cameraLock.TryLock(){dashJSON(w,map[string]any{"mode":mode,"id":id});return};defer cameraLock.Unlock()
@@ -116,7 +117,7 @@ func dashFrame(w http.ResponseWriter,r *http.Request){
  cameraView.Lock();defer cameraView.Unlock()
  if !cameraView.frameExpires.IsZero()&&time.Now().After(cameraView.frameExpires){cameraView.frame=nil;cameraView.frameExpires=time.Time{}}
  if len(cameraView.frame)==0{http.Error(w,"No frame yet",404);return}
- w.Header().Set("Content-Type","image/jpeg");_,_=w.Write(cameraView.frame)
+ if cameraView.lensPosition!=nil{w.Header().Set("X-Lens-Position",strconv.Itoa(*cameraView.lensPosition))};w.Header().Set("X-Camera-ID",cameraView.id);w.Header().Set("Content-Type","image/jpeg");_,_=w.Write(cameraView.frame)
 }
 func dashCameraControl(w http.ResponseWriter,r *http.Request){
  if r.Method!="POST"||r.Header.Get("X-MainCreate-Preview")!="1"{http.Error(w,"Method not allowed",405);return}
@@ -126,12 +127,13 @@ func dashCameraControl(w http.ResponseWriter,r *http.Request){
  if !cameraLock.TryLock(){http.Error(w,"Camera is busy; existing recording remains active",409);return}
  cams,e:=discoverCameras();found:=false;for _,cam:=range cams{if cam.ID==id{found=true}}
  if e!=nil||!found{cameraLock.Unlock();http.Error(w,"Camera unavailable",503);return}
+ cameraDiscoveryCache.Lock();cameraDiscoveryCache.cameras=cams;cameraDiscoveryCache.at=time.Now();cameraDiscoveryCache.Unlock()
  duration:=5*time.Minute;if action=="snapshot"{duration=45*time.Second}
  ctx,cancel:=context.WithTimeout(context.Background(),duration)
- cameraView.Lock();cameraView.mode="preview";cameraView.id=id;cameraView.frame=nil;cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;cameraView.Unlock()
+ cameraView.Lock();cameraView.mode="preview";cameraView.id=id;cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;cameraView.Unlock()
  go func(){
   defer cameraLock.Unlock();defer cancel()
-  defer func(){cameraView.Lock();cameraView.mode="";cameraView.cancel=nil;if action=="live"{cameraView.frame=nil;cameraView.frameExpires=time.Time{}}else if len(cameraView.frame)>0{cameraView.frameExpires=time.Now().Add(5*time.Minute)};cameraView.Unlock()}()
+  defer func(){cameraView.Lock();cameraView.mode="";cameraView.cancel=nil;if action=="live"{cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.frameExpires=time.Time{}}else if len(cameraView.frame)>0{cameraView.frameExpires=time.Now().Add(5*time.Minute)};cameraView.Unlock()}()
   if e:=runPreview(ctx,id,action=="snapshot");e!=nil&&ctx.Err()==nil{log.Printf("camera preview: %v",e)}
  }()
  dashJSON(w,map[string]bool{"ok":true})
@@ -153,7 +155,9 @@ func runPreview(ctx context.Context,id string,single bool)error{
  case <-ctx.Done():<-done;return ctx.Err()
  case <-ticker.C:
   b,e:=os.ReadFile(path);if e==nil&&len(b)>4&&len(b)<4*1024*1024&&b[0]==255&&b[1]==216&&b[len(b)-2]==255&&b[len(b)-1]==217{
-   cameraView.Lock();cameraView.frame=b;cameraView.Unlock()
+   var lens *int
+   if strings.HasPrefix(id,"depthai:"){if raw,err:=os.ReadFile(path+".lens");err==nil{if n,err:=strconv.Atoi(strings.TrimSpace(string(raw)));err==nil&&n>=0&&n<=255{lens=&n}}}
+   cameraView.Lock();cameraView.frame=b;cameraView.lensPosition=lens;cameraView.Unlock()
    if single{_ = cmd.Process.Kill();<-done;return nil}
   }
  }}
@@ -185,7 +189,11 @@ with dai.Device(devices[0]) as device:
                 controls.send(control)
                 previous=current
                 for _ in range(10 if previous.get("focus") is None and supported else 5): q.get()
-            if cv2.imwrite(path+".tmp.jpg",q.get().getCvFrame()): os.replace(path+".tmp.jpg",path)
+            packet=q.get()
+            if supported:
+                with open(path+".lens.tmp","w") as f: f.write(str(packet.getLensPosition()))
+                os.replace(path+".lens.tmp",path+".lens")
+            if cv2.imwrite(path+".tmp.jpg",packet.getCvFrame()): os.replace(path+".tmp.jpg",path)
 `
 func startDashboard() func(){
  addr:=getenv("MAIN_HOST_DASHBOARD_ADDR","0.0.0.0:8080")
