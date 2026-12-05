@@ -193,14 +193,15 @@ func captureSharedCamera(c config,jobID,id string,count int)(string,error){
  started:=time.Now().UTC()
  var last time.Time
  var lens,wb,exposure,iso *int
+ var pipelineMode string
  for i:=0;i<count;i++{
   deadline:=time.Now().Add(15*time.Second)
-  var frame []byte
+  var frame,depth []byte
   for time.Now().Before(deadline){
    cameraView.Lock()
    active:=cameraView.mode!=""&&cameraView.id==id
    if active&&cameraView.frameAt.After(started)&&cameraView.frameAt.After(last)&&len(cameraView.frame)>4{
-    frame=append([]byte(nil),cameraView.frame...);last=cameraView.frameAt;lens=cameraView.lensPosition;wb=cameraView.whiteBalance;exposure=cameraView.exposure;iso=cameraView.iso
+    frame=append([]byte(nil),cameraView.frame...);last=cameraView.frameAt;lens=cameraView.lensPosition;wb=cameraView.whiteBalance;exposure=cameraView.exposure;iso=cameraView.iso;pipelineMode=cameraView.pipelineMode;depth=append([]byte(nil),cameraView.depth...)
    }
    cameraView.Unlock()
    if len(frame)>0{break}
@@ -209,9 +210,10 @@ func captureSharedCamera(c config,jobID,id string,count int)(string,error){
   }
   if len(frame)==0{return "",errors.New("Timed out waiting for fresh camera frame")}
   if e:=uploadFabricAsset(c,jobID,fmt.Sprintf("frame-%02d.jpg",i),"image/jpeg",frame);e!=nil{return "",e}
+  if pipelineMode=="depth"||pipelineMode=="rgb_depth"{if len(depth)==0{return "",errors.New("Depth frame unavailable in active session")};if e:=uploadFabricAsset(c,jobID,fmt.Sprintf("depth-%02d.png",i),"image/png",depth);e!=nil{return "",e}}
   if i+1<count{time.Sleep(time.Second)}
  }
- report:=map[string]any{"camera_id":id,"frame_count":count,"started_at":started,"finished_at":time.Now().UTC(),"source":"shared_session","backend_metadata":map[string]any{"lens_position":lens,"white_balance_k":wb,"exposure_us":exposure,"iso":iso}}
+ report:=map[string]any{"camera_id":id,"frame_count":count,"started_at":started,"finished_at":time.Now().UTC(),"source":"shared_session","pipeline_mode":pipelineMode,"depth_units":"mm","backend_metadata":map[string]any{"lens_position":lens,"white_balance_k":wb,"exposure_us":exposure,"iso":iso}}
  payload,e:=json.Marshal(report);if e!=nil{return "",e};if e=uploadFabricAsset(c,jobID,"camera-report.json","application/json",payload);e!=nil{return "",e}
  return fmt.Sprintf("Captured %d JPEG frame(s) from existing session",count),nil
 }
