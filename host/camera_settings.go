@@ -33,15 +33,18 @@ def autofocus_supported(device):
 def apply_focus(control, settings, supported):
     if not supported: return
     if settings.get("focus") is not None:
+        control.setAutoFocusMode(dai.CameraControl.AutoFocusMode.OFF)
         control.setManualFocus(settings["focus"])
     else:
-        control.setAutoFocusMode(dai.CameraControl.AutoFocusMode.AUTO)
-        control.setAutoFocusTrigger()
+        control.setAutoFocusMode(dai.CameraControl.AutoFocusMode.CONTINUOUS_VIDEO)
 def apply_white_balance(control, settings):
     if settings.get("white_balance_k") is not None:
+        control.setAutoWhiteBalanceMode(dai.CameraControl.AutoWhiteBalanceMode.OFF)
         control.setManualWhiteBalance(settings["white_balance_k"])
     else:
         control.setAutoWhiteBalanceMode(dai.CameraControl.AutoWhiteBalanceMode.AUTO)
+def frame_metadata(packet, supported):
+    return {"lens_position":packet.getLensPosition() if supported else None,"white_balance_k":packet.getColorTemperature(),"exposure_us":int(packet.getExposureTime().total_seconds()*1000000+0.5),"iso":packet.getSensitivity()}
 def apply_exposure(control, settings):
     if settings["mode"] == "manual":
         control.setManualExposure(settings["exposure_us"], settings["iso"])
