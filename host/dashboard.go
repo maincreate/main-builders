@@ -129,8 +129,8 @@ func dashCameras(w http.ResponseWriter,r *http.Request){
  if mode!=""{cameraDiscoveryCache.Lock();cams:=cameraDiscoveryCache.cameras;cameraDiscoveryCache.Unlock();dashJSON(w,map[string]any{"mode":mode,"id":id,"cameras":cams,"capture_fps":fps,"stream_clients":clients,"capture_consumers":consumers,"error":previewError,"live_preview":live});return}
  cameraDiscoveryCache.Lock();defer cameraDiscoveryCache.Unlock()
  if time.Since(cameraDiscoveryCache.at)<30*time.Second{dashJSON(w,map[string]any{"cameras":cameraDiscoveryCache.cameras,"mode":mode,"error":previewError});return}
- if !cameraLock.TryLock(){dashJSON(w,map[string]any{"mode":mode,"id":id,"error":previewError});return};defer cameraLock.Unlock()
- cams,e:=discoverCameras();msg:=previewError;if e!=nil{msg=e.Error()}else{cameraDiscoveryCache.cameras=cams;cameraDiscoveryCache.at=time.Now()}
+ if !cameraLock.TryLock(){dashJSON(w,map[string]any{"mode":mode,"id":id,"error":previewError,"cameras":cameraDiscoveryCache.cameras,"discovery_pending":true});return};defer cameraLock.Unlock()
+ cams,e:=discoverCameras();msg:=previewError;if e!=nil{msg=e.Error();cams=cameraDiscoveryCache.cameras}else{cameraDiscoveryCache.cameras=cams;cameraDiscoveryCache.at=time.Now()}
  dashJSON(w,map[string]any{"cameras":cams,"mode":mode,"error":msg})
 }
 func dashFrame(w http.ResponseWriter,r *http.Request){
@@ -153,6 +153,7 @@ func dashCameraControl(w http.ResponseWriter,r *http.Request){
  cameraView.Lock();cameraView.previewError="";cameraView.mode="preview";cameraView.livePreview=action=="live";cameraView.stopRequested=false;cameraView.captureFPS=0;cameraView.fpsStart=time.Now();cameraView.fpsFrames=0;cameraView.id=id;cameraView.depth=nil;cameraView.pipelineMode="rgb";cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;cameraView.Unlock()
  go func(){
   defer cameraLock.Unlock();defer cancel()
+  defer func(){cameraDiscoveryCache.Lock();cameraDiscoveryCache.at=time.Now();cameraDiscoveryCache.Unlock()}()
   defer func(){cameraView.Lock();cameraView.mode="";cameraView.livePreview=false;cameraView.captureFPS=0;cameraView.cancel=nil;cameraView.depth=nil;if action=="live"{cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{}}else if len(cameraView.frame)>0{cameraView.frameExpires=time.Now().Add(5*time.Minute)};cameraView.Unlock()}()
   if e:=runPreview(ctx,id,action=="snapshot");e!=nil&&ctx.Err()==nil{log.Printf("camera preview: %v",e);cameraView.Lock();cameraView.previewError=e.Error();cameraView.Unlock()}
  }()
@@ -221,15 +222,17 @@ def settings():
 devices=[d for d in dai.Device.getAllAvailableDevices() if d.deviceId==target]
 if len(devices)!=1: raise RuntimeError("Camera unavailable")
 with dai.Device(devices[0]) as device:
-    with dai.Pipeline(device) as p:
+    while True:
+      with dai.Pipeline(device) as p:
         previous=settings()
-        rgbq,depthq,controls,supported=configure_pipeline(p,device,previous,5)
+        target_fps=previous.get("preview_fps") or 5
+        rgbq,depthq,controls,supported=configure_pipeline(p,device,previous,target_fps)
         p.start()
         for _ in range(10): camera_frame(rgbq,depthq,supported)
         while True:
             current=settings()
-            if current.get("pipeline_mode","rgb") != previous.get("pipeline_mode","rgb"):
-                raise RuntimeError("Camera mode changed; restart preview")
+            if current.get("pipeline_mode","rgb") != previous.get("pipeline_mode","rgb") or (current.get("preview_fps") or 5) != target_fps:
+                break
             if current != previous:
                 if controls is not None:
                     control=dai.CameraControl()

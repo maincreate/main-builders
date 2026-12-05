@@ -1,10 +1,13 @@
 package main
 import("encoding/json";"errors";"net/http";"os";"path/filepath";"strings";"sync";"strconv")
-type cameraSettings struct{PipelineMode string `json:"pipeline_mode"`;Mode string `json:"mode"`;Exposure int `json:"exposure_us"`;ISO int `json:"iso"`;Compensation int `json:"compensation"`;Focus *int `json:"focus,omitempty"`;Autofocus int64 `json:"autofocus,omitempty"`;WhiteBalance *int `json:"white_balance_k,omitempty"`}
+type cameraSettings struct{PreviewFPS int `json:"preview_fps"`;PipelineMode string `json:"pipeline_mode"`;Mode string `json:"mode"`;Exposure int `json:"exposure_us"`;ISO int `json:"iso"`;Compensation int `json:"compensation"`;Focus *int `json:"focus,omitempty"`;Autofocus int64 `json:"autofocus,omitempty"`;WhiteBalance *int `json:"white_balance_k,omitempty"`}
 var cameraSettingsMu sync.Mutex
-func defaultCameraSettings()cameraSettings{return cameraSettings{PipelineMode:"rgb",Mode:"auto",Exposure:2500,ISO:100}}
+func defaultCameraSettings()cameraSettings{return cameraSettings{PreviewFPS:5,PipelineMode:"rgb",Mode:"auto",Exposure:2500,ISO:100}}
 func validPipelineMode(m string)bool{return m=="rgb"||m=="depth"||m=="rgb_depth"}
-func validCameraSettings(s cameraSettings)bool{return validPipelineMode(s.PipelineMode)&& (s.Mode=="auto"||s.Mode=="manual")&&s.Exposure>=100&&s.Exposure<=33000&&s.ISO>=100&&s.ISO<=1600&&s.Compensation>=-9&&s.Compensation<=9&&(s.Focus==nil||(*s.Focus>=0&&*s.Focus<=255))&&s.Autofocus>=0&&(s.WhiteBalance==nil||(*s.WhiteBalance>=1000&&*s.WhiteBalance<=12000))}
+// Conservative preview policy, not a claim about sensor maximum FPS. Combined RGB/depth has the largest host transfer cost.
+func previewRates(mode string)[]int{if mode=="rgb_depth"{return []int{5,10,15}};return []int{5,10,15,20,25,30}}
+func validPreviewFPS(mode string,fps int)bool{if fps==0{return true};for _,v:=range previewRates(mode){if fps==v{return true}};return false}
+func validCameraSettings(s cameraSettings)bool{return validPreviewFPS(s.PipelineMode,s.PreviewFPS)&&validPipelineMode(s.PipelineMode)&& (s.Mode=="auto"||s.Mode=="manual")&&s.Exposure>=100&&s.Exposure<=33000&&s.ISO>=100&&s.ISO<=1600&&s.Compensation>=-9&&s.Compensation<=9&&(s.Focus==nil||(*s.Focus>=0&&*s.Focus<=255))&&s.Autofocus>=0&&(s.WhiteBalance==nil||(*s.WhiteBalance>=1000&&*s.WhiteBalance<=12000))}
 func cameraSettingsPath(id string)string{return filepath.Join(dataDir,"camera-settings-"+strings.ReplaceAll(id,":","-")+".json")}
 func readCameraSettings(id string)(cameraSettings,error){
  s:=defaultCameraSettings();if !validCameraID(id)||!strings.HasPrefix(id,"depthai:"){return s,errors.New("Exposure controls currently support DepthAI cameras only")}
@@ -21,7 +24,7 @@ func dashCameraSettings(w http.ResponseWriter,r *http.Request){
  id:=r.URL.Query().Get("id")
  if r.Method=="POST"{if r.Header.Get("X-MainCreate-Preview")!="1"{http.Error(w,"Invalid request",403);return};s,_:=readCameraSettings(id);r.Body=http.MaxBytesReader(w,r.Body,2048);d:=json.NewDecoder(r.Body);d.DisallowUnknownFields();if e:=d.Decode(&s);e!=nil||!validCameraSettings(s){http.Error(w,"Invalid settings",400);return};if e:=writeCameraSettings(id,s);e!=nil{http.Error(w,e.Error(),400);return}
  }else if r.Method!="GET"{http.Error(w,"Method not allowed",405);return}
- s,e:=readCameraSettings(id);if e!=nil{http.Error(w,e.Error(),400);return};dashJSON(w,s)
+ s,e:=readCameraSettings(id);if e!=nil{http.Error(w,e.Error(),400);return};if s.PreviewFPS==0{s.PreviewFPS=5};dashJSON(w,map[string]any{"pipeline_mode":s.PipelineMode,"preview_fps":s.PreviewFPS,"preview_rates":previewRates(s.PipelineMode),"mode":s.Mode,"exposure_us":s.Exposure,"iso":s.ISO,"compensation":s.Compensation,"focus":s.Focus,"autofocus":s.Autofocus,"white_balance_k":s.WhiteBalance})
 }
 func remoteCameraSettings(c config,j fabricJob,write bool)(string,error){
  id:=j.Parameters.CameraID
