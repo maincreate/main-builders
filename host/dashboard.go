@@ -128,9 +128,9 @@ func dashHistory(w http.ResponseWriter,r *http.Request){
 }
 func dashDevices(w http.ResponseWriter,r *http.Request){d,e:=scanUSBSerial();if e!=nil{http.Error(w,"USB scan failed",503);return};dashJSON(w,d)}
 func dashCameras(w http.ResponseWriter,r *http.Request){
- cameraView.Lock();mode,id:=cameraView.mode,cameraView.id;fps,clients,consumers:=cameraView.captureFPS,cameraView.streamClients,cameraView.captureConsumers;previewError,live:=cameraView.previewError,cameraView.livePreview;requested,effective,recovery:=cameraView.requestedFPS,cameraView.effectiveFPS,cameraView.recoveryStatus;cameraView.Unlock()
+ cameraView.Lock();mode,id:=cameraView.mode,cameraView.id;fps,clients,consumers:=cameraView.captureFPS,cameraView.streamClients,cameraView.captureConsumers;previewError,live:=cameraView.previewError,cameraView.livePreview;requested,effective,recovery:=cameraView.requestedFPS,cameraView.effectiveFPS,cameraView.recoveryStatus;cameraView.Unlock();recording:=cameraRecordingStatus()
  // Avoid SDK discovery while the device is booted and in use.
- if mode!=""{cameraDiscoveryCache.Lock();cams:=cameraDiscoveryCache.cameras;cameraDiscoveryCache.Unlock();dashJSON(w,map[string]any{"mode":mode,"id":id,"cameras":cams,"capture_fps":fps,"stream_clients":clients,"capture_consumers":consumers,"error":previewError,"live_preview":live,"requested_fps":requested,"effective_fps":effective,"recovery_status":recovery});return}
+ if mode!=""{cameraDiscoveryCache.Lock();cams:=cameraDiscoveryCache.cameras;cameraDiscoveryCache.Unlock();dashJSON(w,map[string]any{"mode":mode,"id":id,"cameras":cams,"capture_fps":fps,"stream_clients":clients,"capture_consumers":consumers,"error":previewError,"live_preview":live,"requested_fps":requested,"effective_fps":effective,"recovery_status":recovery,"recording":recording});return}
  cameraDiscoveryCache.Lock();defer cameraDiscoveryCache.Unlock()
  if time.Since(cameraDiscoveryCache.at)<30*time.Second{dashJSON(w,map[string]any{"cameras":cameraDiscoveryCache.cameras,"mode":mode,"error":previewError});return}
  if !cameraLock.TryLock(){dashJSON(w,map[string]any{"mode":mode,"id":id,"error":previewError,"cameras":cameraDiscoveryCache.cameras,"discovery_pending":true});return};defer cameraLock.Unlock()
@@ -147,10 +147,14 @@ func dashCameraControl(w http.ResponseWriter,r *http.Request){
  if r.Method!="POST"||r.Header.Get("X-MainCreate-Preview")!="1"{http.Error(w,"Method not allowed",405);return}
  action,id:=r.URL.Query().Get("action"),r.URL.Query().Get("id")
  if action=="stop"{cameraView.Lock();if cameraView.mode=="preview"&&cameraView.cancel!=nil{cameraView.stopRequested=true;if cameraView.captureConsumers==0{cameraView.cancel()}};cameraView.Unlock();dashJSON(w,map[string]bool{"ok":true});return}
- if !validCameraID(id)||(action!="snapshot"&&action!="live"){http.Error(w,"Invalid camera request",400);return}
- if !cameraLock.TryLock(){http.Error(w,"Camera is busy; existing recording remains active",409);return}
+ if e:=startCameraPreview(id,action);e!=nil{http.Error(w,e.Error(),409);return}
+ dashJSON(w,map[string]bool{"ok":true})
+}
+func startCameraPreview(id,action string)error{
+ if !validCameraID(id)||(action!="snapshot"&&action!="live"){return fmt.Errorf("Invalid camera request")}
+ if !cameraLock.TryLock(){return fmt.Errorf("Camera is busy; existing recording remains active")}
  cams,e:=discoverCameras();found:=false;for _,cam:=range cams{if cam.ID==id{found=true}}
- if e!=nil||!found{cameraLock.Unlock();http.Error(w,"Camera unavailable",503);return}
+ if e!=nil||!found{cameraLock.Unlock();return fmt.Errorf("Camera unavailable")}
  cameraDiscoveryCache.Lock();cameraDiscoveryCache.cameras=cams;cameraDiscoveryCache.at=time.Now();cameraDiscoveryCache.Unlock()
  duration:=5*time.Minute;if action=="snapshot"{duration=45*time.Second}
  ctx,cancel:=context.WithTimeout(context.Background(),duration)
@@ -158,10 +162,10 @@ func dashCameraControl(w http.ResponseWriter,r *http.Request){
  go func(){
   defer cameraLock.Unlock();defer cancel()
   defer func(){cameraDiscoveryCache.Lock();cameraDiscoveryCache.at=time.Now();cameraDiscoveryCache.Unlock()}()
-  defer func(){cameraView.Lock();cameraView.mode="";cameraView.livePreview=false;cameraView.captureFPS=0;cameraView.cancel=nil;cameraView.depth=nil;if action=="live"{cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{}}else if len(cameraView.frame)>0{cameraView.frameExpires=time.Now().Add(5*time.Minute)};cameraView.Unlock()}()
+  defer func(){cameraView.Lock();finishRecordingSession(cameraView.previewSession,"preview_ended");cameraView.mode="";cameraView.livePreview=false;cameraView.captureFPS=0;cameraView.cancel=nil;cameraView.depth=nil;if action=="live"{cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{}}else if len(cameraView.frame)>0{cameraView.frameExpires=time.Now().Add(5*time.Minute)};cameraView.Unlock()}()
   if e:=runPreview(ctx,id,action=="snapshot");e!=nil&&ctx.Err()==nil{log.Printf("camera preview: %v",e);cameraView.Lock();cameraView.previewError=e.Error();cameraView.Unlock()}
  }()
- dashJSON(w,map[string]bool{"ok":true})
+ return nil
 }
 // A published frame is immutable. Readers copy slice headers under the lock,
 // then send outside it so a slow browser cannot block capture.
@@ -169,7 +173,7 @@ type previewMeta struct { Lens *int `json:"lens_position"`; WB *int `json:"white
 func publishPreview(b,depth []byte,meta previewMeta){
  cameraView.Lock();defer cameraView.Unlock()
  cameraView.frame=b;cameraView.depth=depth;cameraView.pipelineMode=meta.PipelineMode;if cameraView.pipelineMode==""{cameraView.pipelineMode="rgb"}
- cameraView.lensPosition=meta.Lens;cameraView.whiteBalance=meta.WB;cameraView.exposure=meta.Exposure;cameraView.iso=meta.ISO;cameraView.frameAt=time.Now();cameraView.sequence++
+ cameraView.lensPosition=meta.Lens;cameraView.whiteBalance=meta.WB;cameraView.exposure=meta.Exposure;cameraView.iso=meta.ISO;cameraView.frameAt=time.Now();cameraView.sequence++;recordPreviewFrame(cameraView.previewSession,cameraView.id,b,cameraView.frameAt,cameraView.pipelineMode)
  cameraView.fpsFrames++;if elapsed:=time.Since(cameraView.fpsStart);elapsed>=time.Second{cameraView.captureFPS=float64(cameraView.fpsFrames)/elapsed.Seconds();cameraView.fpsStart=time.Now();cameraView.fpsFrames=0}
 }
 func readPreviewPacket(r io.Reader)([]byte,error){var n uint32;if e:=binary.Read(r,binary.BigEndian,&n);e!=nil{return nil,e};if n>4*1024*1024{return nil,fmt.Errorf("preview packet too large")};b:=make([]byte,n);_,e:=io.ReadFull(r,b);return b,e}
