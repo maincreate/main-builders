@@ -46,6 +46,7 @@ type cameraInfo struct {
  Backend string `json:"backend"`
  Name string `json:"name"`
  Autofocus *bool `json:"autofocus,omitempty"`
+ Modes []string `json:"modes"`
 }
 func validCameraID(id string) bool { return cameraIDPattern.MatchString(id) }
 
@@ -61,6 +62,11 @@ if sys.argv[1] == "discover":
         try:
             with dai.Device(d) as device:
                 item["autofocus"]=autofocus_supported(device)
+                sockets={c.socket for c in device.getConnectedCameraFeatures()}
+                item["modes"]=["rgb"] if dai.CameraBoardSocket.CAM_A in sockets else []
+                if {dai.CameraBoardSocket.CAM_B,dai.CameraBoardSocket.CAM_C}.issubset(sockets):
+                    item["modes"].append("depth")
+                    if "rgb" in item["modes"]: item["modes"].append("rgb_depth")
         except Exception:
             pass
         result.append(item)
@@ -75,25 +81,17 @@ else:
         raise RuntimeError("Selected DepthAI device unavailable")
     with dai.Device(devices[0]) as device:
         with dai.Pipeline(device) as pipeline:
-            camera = pipeline.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
-            queue = camera.requestOutput((1280,720), type=dai.ImgFrame.Type.BGR888p, fps=10).createOutputQueue()
-            control_queue = camera.inputControl.createInputQueue()
+            rgbq,depthq,controls,supported=configure_pipeline(pipeline,device,settings,10)
             pipeline.start()
-            supported=autofocus_supported(device)
-            for apply in (lambda c: apply_exposure(c,settings),lambda c: apply_white_balance(c,settings),lambda c: apply_focus(c,settings,supported)):
-                control = dai.CameraControl()
-                apply(control)
-                control_queue.send(control)
-            for _ in range(30):
-                queue.get()
+            for _ in range(15): camera_frame(rgbq,depthq,supported)
             for i in range(count):
-                packet = queue.get()
-                frame = packet.getCvFrame()
-                if not cv2.imwrite(directory+"/frame-%02d.jpg"%i, frame):
+                frame,depth,meta=camera_frame(rgbq,depthq,supported)
+                if depth is not None and not cv2.imwrite(directory+"/depth-%02d.png"%i,depth):
+                    raise RuntimeError("Depth write failed")
+                if not cv2.imwrite(directory+"/frame-%02d.jpg"%i,frame):
                     raise RuntimeError("Image write failed")
-                if i+1 < count:
-                    time.sleep(1)
-            print("MAINCREATE_JSON:"+json.dumps({"usb_speed":str(device.getUsbSpeed()),"autofocus_supported":supported,**frame_metadata(packet,supported),"settings":settings}),flush=True)
+                if i+1<count: time.sleep(1)
+            print("MAINCREATE_JSON:"+json.dumps({"usb_speed":str(device.getUsbSpeed()),"autofocus_supported":supported,**meta,"settings":settings,"pipeline_mode":settings.get("pipeline_mode","rgb"),"depth_units":"mm"}),flush=True)
 `
 
 // SDK diagnostics may be printed on stdout. Only accept the explicitly tagged result.
@@ -122,7 +120,7 @@ func discoverCameras() ([]cameraInfo,error) {
   driver,err:=filepath.EvalSymlinks(filepath.Join(entry,"device","driver"))
   if err!=nil||filepath.Base(driver)!="uvcvideo"{continue}
   name,_:=os.ReadFile(filepath.Join(entry,"name"))
-  result=append(result,cameraInfo{ID:id,Backend:"uvc",Name:strings.TrimSpace(string(name))})
+  result=append(result,cameraInfo{ID:id,Backend:"uvc",Name:strings.TrimSpace(string(name)),Modes:[]string{"rgb"}})
  }
  if _,err:=os.Stat(cameraPython);err==nil {
   ctx,cancel:=context.WithTimeout(context.Background(),15*time.Second)
@@ -136,11 +134,12 @@ func discoverCameras() ([]cameraInfo,error) {
  return result,nil
 }
 
-func captureCamera(c config,jobID,id string,count int)(string,error){
+func captureCamera(c config,jobID,id string,count int, requestedMode ...string)(string,error){
+ selectedMode:="";if len(requestedMode)>0{selectedMode=requestedMode[0]};if selectedMode!=""&&!validPipelineMode(selectedMode){return "",errors.New("invalid camera pipeline mode")};if !strings.HasPrefix(id,"depthai:")&&selectedMode!=""&&selectedMode!="rgb"{return "",errors.New("depth requires stereo hardware")}
  if !validCameraID(id)||count<1||count>30{return "",errors.New("invalid camera ID or frame count")}
  // Reuse a live session instead of tearing down a camera already in use.
  if !cameraLock.TryLock(){
-  return captureSharedCamera(c,jobID,id,count)
+  return captureSharedCamera(c,jobID,id,count,selectedMode)
  }
  defer cameraLock.Unlock()
  cameraView.Lock();cameraView.generation=0;cameraView.mode="recording";cameraView.id=id;cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{};cameraView.Unlock()
@@ -162,7 +161,7 @@ func captureCamera(c config,jobID,id string,count int)(string,error){
  defer func(){close(stopFrames);<-framesDone}()
  var metadata []byte
  if strings.HasPrefix(id,"depthai:"){
-  settings,e:=cameraSettingsJSON(id);if e!=nil{return "",e}
+  saved,e:=readCameraSettings(id);if e!=nil{return "",e};if selectedMode!=""{saved.PipelineMode=selectedMode};raw,e:=json.Marshal(saved);if e!=nil{return "",e};settings:=string(raw)
   metadata,err=cameraCommand(ctx,cameraPython,"-I","-c",depthaiCameraScript,"capture",strings.TrimPrefix(id,"depthai:"),dir,fmt.Sprint(count),settings).Output()
  }else{
   node:="/dev/"+strings.TrimPrefix(id,"uvc:")
@@ -181,6 +180,7 @@ func captureCamera(c config,jobID,id string,count int)(string,error){
   if data[0]!=0xff||data[1]!=0xd8||data[len(data)-2]!=0xff||data[len(data)-1]!=0xd9{return "",errors.New("invalid JPEG frame")}
   cameraView.Lock();cameraView.frame=data;cameraView.Unlock()
   if err=uploadFabricAsset(c,jobID,name,"image/jpeg",data);err!=nil{return "",err}
+  depthName:=fmt.Sprintf("depth-%02d.png",i);if d,e:=os.ReadFile(filepath.Join(dir,depthName));e==nil{if len(d)>4*1024*1024{return "",errors.New("depth frame too large")};if e=uploadFabricAsset(c,jobID,depthName,"image/png",d);e!=nil{return "",e}}else if !os.IsNotExist(e){return "",e}
  }
  report:=map[string]any{"camera_id":id,"frame_count":count,"started_at":started,"finished_at":time.Now().UTC()}
  if len(metadata)>0{raw,e:=cameraResult(metadata);if e!=nil{return "",e};report["backend_metadata"]=json.RawMessage(raw)}
@@ -190,18 +190,19 @@ func captureCamera(c config,jobID,id string,count int)(string,error){
  return fmt.Sprintf("Captured %d JPEG frame(s)",count),nil
 }
 
-func captureSharedCamera(c config,jobID,id string,count int)(string,error){
+func captureSharedCamera(c config,jobID,id string,count int,requestedMode ...string)(string,error){
  started:=time.Now().UTC()
  var last time.Time
  var lens,wb,exposure,iso *int
+ var pipelineMode string
  for i:=0;i<count;i++{
   deadline:=time.Now().Add(15*time.Second)
-  var frame []byte
+  var frame,depth []byte
   for time.Now().Before(deadline){
    cameraView.Lock()
    active:=cameraView.mode!=""&&cameraView.id==id
    if active&&cameraView.frameAt.After(started)&&cameraView.frameAt.After(last)&&len(cameraView.frame)>4{
-    frame=append([]byte(nil),cameraView.frame...);last=cameraView.frameAt;lens=cameraView.lensPosition;wb=cameraView.whiteBalance;exposure=cameraView.exposure;iso=cameraView.iso
+    frame=append([]byte(nil),cameraView.frame...);last=cameraView.frameAt;lens=cameraView.lensPosition;wb=cameraView.whiteBalance;exposure=cameraView.exposure;iso=cameraView.iso;pipelineMode=cameraView.pipelineMode;depth=append([]byte(nil),cameraView.depth...)
    }
    cameraView.Unlock()
    if len(frame)>0{break}
@@ -209,10 +210,12 @@ func captureSharedCamera(c config,jobID,id string,count int)(string,error){
    time.Sleep(100*time.Millisecond)
   }
   if len(frame)==0{return "",errors.New("Timed out waiting for fresh camera frame")}
+  if len(requestedMode)>0&&requestedMode[0]!=""&&requestedMode[0]!=pipelineMode{return "",errors.New("Active camera session uses a different pipeline mode; stop preview first")}
   if e:=uploadFabricAsset(c,jobID,fmt.Sprintf("frame-%02d.jpg",i),"image/jpeg",frame);e!=nil{return "",e}
+  if pipelineMode=="depth"||pipelineMode=="rgb_depth"{if len(depth)==0{return "",errors.New("Depth frame unavailable in active session")};if e:=uploadFabricAsset(c,jobID,fmt.Sprintf("depth-%02d.png",i),"image/png",depth);e!=nil{return "",e}}
   if i+1<count{time.Sleep(time.Second)}
  }
- report:=map[string]any{"camera_id":id,"frame_count":count,"started_at":started,"finished_at":time.Now().UTC(),"source":"shared_session","backend_metadata":map[string]any{"lens_position":lens,"white_balance_k":wb,"exposure_us":exposure,"iso":iso}}
+ report:=map[string]any{"camera_id":id,"frame_count":count,"started_at":started,"finished_at":time.Now().UTC(),"source":"shared_session","pipeline_mode":pipelineMode,"depth_units":"mm","backend_metadata":map[string]any{"lens_position":lens,"white_balance_k":wb,"exposure_us":exposure,"iso":iso}}
  payload,e:=json.Marshal(report);if e!=nil{return "",e};if e=uploadFabricAsset(c,jobID,"camera-report.json","application/json",payload);e!=nil{return "",e}
  return fmt.Sprintf("Captured %d JPEG frame(s) from existing session",count),nil
 }
