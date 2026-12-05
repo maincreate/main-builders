@@ -52,6 +52,7 @@ var cameraView struct {
  livePreview bool
  fpsStart time.Time
  fpsFrames int
+ previewError string
  frameExpires time.Time
 }
 func dashHeartbeat(){dashboardState.Lock();dashboardState.heartbeat=time.Now();dashboardState.Unlock()}
@@ -123,13 +124,13 @@ func dashHistory(w http.ResponseWriter,r *http.Request){
 }
 func dashDevices(w http.ResponseWriter,r *http.Request){d,e:=scanUSBSerial();if e!=nil{http.Error(w,"USB scan failed",503);return};dashJSON(w,d)}
 func dashCameras(w http.ResponseWriter,r *http.Request){
- cameraView.Lock();mode,id:=cameraView.mode,cameraView.id;fps,clients,consumers:=cameraView.captureFPS,cameraView.streamClients,cameraView.captureConsumers;cameraView.Unlock()
+ cameraView.Lock();mode,id:=cameraView.mode,cameraView.id;fps,clients,consumers:=cameraView.captureFPS,cameraView.streamClients,cameraView.captureConsumers;previewError,live:=cameraView.previewError,cameraView.livePreview;cameraView.Unlock()
  // Avoid SDK discovery while the device is booted and in use.
- if mode!=""{cameraDiscoveryCache.Lock();cams:=cameraDiscoveryCache.cameras;cameraDiscoveryCache.Unlock();dashJSON(w,map[string]any{"mode":mode,"id":id,"cameras":cams,"capture_fps":fps,"stream_clients":clients,"capture_consumers":consumers});return}
+ if mode!=""{cameraDiscoveryCache.Lock();cams:=cameraDiscoveryCache.cameras;cameraDiscoveryCache.Unlock();dashJSON(w,map[string]any{"mode":mode,"id":id,"cameras":cams,"capture_fps":fps,"stream_clients":clients,"capture_consumers":consumers,"error":previewError,"live_preview":live});return}
  cameraDiscoveryCache.Lock();defer cameraDiscoveryCache.Unlock()
- if time.Since(cameraDiscoveryCache.at)<30*time.Second{dashJSON(w,map[string]any{"cameras":cameraDiscoveryCache.cameras,"mode":mode});return}
- if !cameraLock.TryLock(){dashJSON(w,map[string]any{"mode":mode,"id":id});return};defer cameraLock.Unlock()
- cams,e:=discoverCameras();msg:="";if e!=nil{msg=e.Error()}else{cameraDiscoveryCache.cameras=cams;cameraDiscoveryCache.at=time.Now()}
+ if time.Since(cameraDiscoveryCache.at)<30*time.Second{dashJSON(w,map[string]any{"cameras":cameraDiscoveryCache.cameras,"mode":mode,"error":previewError});return}
+ if !cameraLock.TryLock(){dashJSON(w,map[string]any{"mode":mode,"id":id,"error":previewError});return};defer cameraLock.Unlock()
+ cams,e:=discoverCameras();msg:=previewError;if e!=nil{msg=e.Error()}else{cameraDiscoveryCache.cameras=cams;cameraDiscoveryCache.at=time.Now()}
  dashJSON(w,map[string]any{"cameras":cams,"mode":mode,"error":msg})
 }
 func dashFrame(w http.ResponseWriter,r *http.Request){
@@ -149,11 +150,11 @@ func dashCameraControl(w http.ResponseWriter,r *http.Request){
  cameraDiscoveryCache.Lock();cameraDiscoveryCache.cameras=cams;cameraDiscoveryCache.at=time.Now();cameraDiscoveryCache.Unlock()
  duration:=5*time.Minute;if action=="snapshot"{duration=45*time.Second}
  ctx,cancel:=context.WithTimeout(context.Background(),duration)
- cameraView.Lock();cameraView.mode="preview";cameraView.livePreview=action=="live";cameraView.stopRequested=false;cameraView.captureFPS=0;cameraView.fpsStart=time.Now();cameraView.fpsFrames=0;cameraView.id=id;cameraView.depth=nil;cameraView.pipelineMode="rgb";cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;cameraView.Unlock()
+ cameraView.Lock();cameraView.previewError="";cameraView.mode="preview";cameraView.livePreview=action=="live";cameraView.stopRequested=false;cameraView.captureFPS=0;cameraView.fpsStart=time.Now();cameraView.fpsFrames=0;cameraView.id=id;cameraView.depth=nil;cameraView.pipelineMode="rgb";cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;cameraView.Unlock()
  go func(){
   defer cameraLock.Unlock();defer cancel()
   defer func(){cameraView.Lock();cameraView.mode="";cameraView.livePreview=false;cameraView.captureFPS=0;cameraView.cancel=nil;cameraView.depth=nil;if action=="live"{cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{}}else if len(cameraView.frame)>0{cameraView.frameExpires=time.Now().Add(5*time.Minute)};cameraView.Unlock()}()
-  if e:=runPreview(ctx,id,action=="snapshot");e!=nil&&ctx.Err()==nil{log.Printf("camera preview: %v",e)}
+  if e:=runPreview(ctx,id,action=="snapshot");e!=nil&&ctx.Err()==nil{log.Printf("camera preview: %v",e);cameraView.Lock();cameraView.previewError=e.Error();cameraView.Unlock()}
  }()
  dashJSON(w,map[string]bool{"ok":true})
 }
@@ -172,15 +173,26 @@ func readPreviewJPEG(r *bufio.Reader)([]byte,error){
  for{v,e:=r.ReadByte();if e!=nil{return nil,e};if len(b)==0{if prev==255&&v==216{b=[]byte{255,216}}}else{b=append(b,v);if prev==255&&v==217{return b,nil};if len(b)>4*1024*1024{return nil,fmt.Errorf("preview JPEG too large")}};prev=v}
 }
 func runPreview(ctx context.Context,id string,single bool)error{
+ ctx,cancel:=context.WithCancel(ctx);defer cancel()
  var cmd *exec.Cmd
  isDepth:=strings.HasPrefix(id,"depthai:")
  if isDepth{cmd=cameraCommand(ctx,cameraPython,"-I","-c",depthaiPreviewScript,strings.TrimPrefix(id,"depthai:"),cameraSettingsPath(id))}else{
  cmd=cameraCommand(ctx,cameraFFmpeg,"-nostdin","-loglevel","error","-f","v4l2","-i","/dev/"+strings.TrimPrefix(id,"uvc:"),"-vf","fps=30,scale=1280:720:force_original_aspect_ratio=decrease","-q:v","4","-f","image2pipe","-vcodec","mjpeg","pipe:1")}
- pipe,e:=cmd.StdoutPipe();if e!=nil{return e};if e=cmd.Start();e!=nil{return e};defer func(){_ = cmd.Process.Kill();_ = cmd.Wait()}()
+ var pipe io.ReadCloser
+ var writer *os.File
+ var e error
+ if isDepth{pipeFile,w,err:=os.Pipe();if err!=nil{return err};pipe=pipeFile;writer=w;cmd.ExtraFiles=[]*os.File{writer};cmd.Stdout=os.Stderr}else{pipe,e=cmd.StdoutPipe();if e!=nil{return e}}
+ defer pipe.Close();if writer!=nil{defer writer.Close()}
+ cmd.Stderr=os.Stderr
+ if e=cmd.Start();e!=nil{return e};if writer!=nil{_ = writer.Close()};defer func(){_ = cmd.Process.Kill();_ = cmd.Wait()}()
+ firstFrame:=make(chan struct{});timedOut:=make(chan struct{});timerDone:=make(chan struct{});defer close(timerDone)
+ go func(){timer:=time.NewTimer(20*time.Second);defer timer.Stop();select{case <-timer.C:close(timedOut);cancel();case <-firstFrame:case <-timerDone:}}()
  reader:=bufio.NewReaderSize(pipe,128*1024)
+ first:=true
+ packetError:=func(err error)error{select{case <-timedOut:return fmt.Errorf("Camera did not deliver its first frame within 20 seconds");default:return fmt.Errorf("Camera frame transport: %w (see host service logs)",err)}}
  for{if ctx.Err()!=nil{return ctx.Err()};var b,depth []byte;var meta previewMeta
- if isDepth{raw,e:=readPreviewPacket(reader);if e!=nil{return e};if e=json.Unmarshal(raw,&meta);e!=nil{return e};b,e=readPreviewPacket(reader);if e!=nil{return e};depth,e=readPreviewPacket(reader);if e!=nil{return e}}else{b,e=readPreviewJPEG(reader);if e!=nil{return e}}
- if len(b)<4||b[0]!=255||b[1]!=216||b[len(b)-2]!=255||b[len(b)-1]!=217{return fmt.Errorf("invalid preview JPEG")};publishPreview(b,depth,meta);if single{return nil}
+ if isDepth{raw,e:=readPreviewPacket(reader);if e!=nil{return packetError(e)};if e=json.Unmarshal(raw,&meta);e!=nil{return packetError(e)};b,e=readPreviewPacket(reader);if e!=nil{return packetError(e)};depth,e=readPreviewPacket(reader);if e!=nil{return packetError(e)}}else{b,e=readPreviewJPEG(reader);if e!=nil{return packetError(e)}}
+ if len(b)<4||b[0]!=255||b[1]!=216||b[len(b)-2]!=255||b[len(b)-1]!=217{return fmt.Errorf("invalid preview JPEG")};publishPreview(b,depth,meta);if first{close(firstFrame);first=false};if single{return nil}
  }
 }
 func dashStream(w http.ResponseWriter,r *http.Request){
@@ -198,9 +210,10 @@ func dashStream(w http.ResponseWriter,r *http.Request){
 const depthaiPreviewScript = depthaiExposureScript + `
 import sys, os, json, struct, cv2, depthai as dai
 target,settings_path=sys.argv[1:]
+frame_pipe=os.fdopen(3,"wb")
 def emit(data):
-    sys.stdout.buffer.write(struct.pack(">I",len(data)))
-    sys.stdout.buffer.write(data)
+    frame_pipe.write(struct.pack(">I",len(data)))
+    frame_pipe.write(data)
 def settings():
     try:
         with open(settings_path) as f: return json.load(f)
@@ -210,7 +223,7 @@ if len(devices)!=1: raise RuntimeError("Camera unavailable")
 with dai.Device(devices[0]) as device:
     with dai.Pipeline(device) as p:
         previous=settings()
-        rgbq,depthq,controls,supported=configure_pipeline(p,device,previous,30)
+        rgbq,depthq,controls,supported=configure_pipeline(p,device,previous,5)
         p.start()
         for _ in range(10): camera_frame(rgbq,depthq,supported)
         while True:
@@ -238,7 +251,7 @@ with dai.Device(devices[0]) as device:
             emit(json.dumps(meta).encode())
             emit(jpeg.tobytes())
             emit(png)
-            sys.stdout.buffer.flush()
+            frame_pipe.flush()
 `
 func startDashboard() func(){
  addr:=getenv("MAIN_HOST_DASHBOARD_ADDR","0.0.0.0:8080")
