@@ -35,7 +35,7 @@ type captureStats struct{
  lastAttempt uint64
 }
 func(s *captureStats) event(at time.Time,kind,detail string,gap float64){
- if kind=="attempt_started"{s.AttemptStarts++};if kind=="attempt_ended"{s.AttemptEnds++};if len(detail)>2048{detail=detail[len(detail)-2048:]}
+ if kind=="attempt_started"{s.AttemptStarts++};if kind=="attempt_ended"{s.AttemptEnds++};if len(detail)>768{detail=detail[len(detail)-768:]}
  if len(s.Events)>=32{s.Events=append([]captureEvent(nil),s.Events[len(s.Events)-31:]...)}
  s.Events=append(s.Events,captureEvent{at.UTC(),kind,detail,gap})
 }
