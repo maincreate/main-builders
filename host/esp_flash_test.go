@@ -52,3 +52,11 @@ func TestControllerEvidenceReceiptIsMandatory(t *testing.T){
   t.Fatal("accepted missing verified recovery receipt")
  }
 }
+
+func TestControllerEvidenceWithoutBackup(t *testing.T){
+ server:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+  _=json.NewEncoder(w).Encode(map[string]any{"authorized":true,"port":"/dev/ttyACM0","mac":"44:bd:8d:78:15:e8","flash_size":"16MB","security_sha256":strings.Repeat("a",64)})
+ }))
+ defer server.Close()
+ if err:=verifyControllerFlashEvidence(config{Controller:server.URL,ID:"runner",Token:"secret"},strings.Repeat("1",32),"",strings.Repeat("3",32),"/dev/ttyACM0","44:bd:8d:78:15:e8");err!=nil{t.Fatal(err)}
+}
