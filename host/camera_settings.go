@@ -1,9 +1,10 @@
 package main
 import("encoding/json";"errors";"net/http";"os";"path/filepath";"strings";"sync";"strconv")
-type cameraSettings struct{Mode string `json:"mode"`;Exposure int `json:"exposure_us"`;ISO int `json:"iso"`;Compensation int `json:"compensation"`;Focus *int `json:"focus,omitempty"`;Autofocus int64 `json:"autofocus,omitempty"`;WhiteBalance *int `json:"white_balance_k,omitempty"`}
+type cameraSettings struct{PipelineMode string `json:"pipeline_mode"`;Mode string `json:"mode"`;Exposure int `json:"exposure_us"`;ISO int `json:"iso"`;Compensation int `json:"compensation"`;Focus *int `json:"focus,omitempty"`;Autofocus int64 `json:"autofocus,omitempty"`;WhiteBalance *int `json:"white_balance_k,omitempty"`}
 var cameraSettingsMu sync.Mutex
-func defaultCameraSettings()cameraSettings{return cameraSettings{Mode:"auto",Exposure:2500,ISO:100}}
-func validCameraSettings(s cameraSettings)bool{return (s.Mode=="auto"||s.Mode=="manual")&&s.Exposure>=100&&s.Exposure<=33000&&s.ISO>=100&&s.ISO<=1600&&s.Compensation>=-9&&s.Compensation<=9&&(s.Focus==nil||(*s.Focus>=0&&*s.Focus<=255))&&s.Autofocus>=0&&(s.WhiteBalance==nil||(*s.WhiteBalance>=1000&&*s.WhiteBalance<=12000))}
+func defaultCameraSettings()cameraSettings{return cameraSettings{PipelineMode:"rgb",Mode:"auto",Exposure:2500,ISO:100}}
+func validPipelineMode(m string)bool{return m=="rgb"||m=="depth"||m=="rgb_depth"}
+func validCameraSettings(s cameraSettings)bool{return validPipelineMode(s.PipelineMode)&& (s.Mode=="auto"||s.Mode=="manual")&&s.Exposure>=100&&s.Exposure<=33000&&s.ISO>=100&&s.ISO<=1600&&s.Compensation>=-9&&s.Compensation<=9&&(s.Focus==nil||(*s.Focus>=0&&*s.Focus<=255))&&s.Autofocus>=0&&(s.WhiteBalance==nil||(*s.WhiteBalance>=1000&&*s.WhiteBalance<=12000))}
 func cameraSettingsPath(id string)string{return filepath.Join(dataDir,"camera-settings-"+strings.ReplaceAll(id,":","-")+".json")}
 func readCameraSettings(id string)(cameraSettings,error){
  s:=defaultCameraSettings();if !validCameraID(id)||!strings.HasPrefix(id,"depthai:"){return s,errors.New("Exposure controls currently support DepthAI cameras only")}
@@ -43,6 +44,37 @@ def apply_white_balance(control, settings):
         control.setManualWhiteBalance(settings["white_balance_k"])
     else:
         control.setAutoWhiteBalanceMode(dai.CameraControl.AutoWhiteBalanceMode.AUTO)
+def configure_pipeline(p, device, settings, fps):
+    mode=settings.get("pipeline_mode","rgb")
+    sockets={c.socket for c in device.getConnectedCameraFeatures()}
+    supported=autofocus_supported(device)
+    rgbq=depthq=controls=None
+    if mode in ("rgb","rgb_depth"):
+        camera=p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
+        apply_exposure(camera.initialControl,settings)
+        apply_focus(camera.initialControl,settings,supported)
+        apply_white_balance(camera.initialControl,settings)
+        rgbq=camera.requestOutput((1280,720),type=dai.ImgFrame.Type.BGR888p,fps=fps).createOutputQueue(maxSize=1,blocking=False)
+        controls=camera.inputControl.createInputQueue()
+    if mode in ("depth","rgb_depth"):
+        if not {dai.CameraBoardSocket.CAM_B,dai.CameraBoardSocket.CAM_C}.issubset(sockets):
+            raise RuntimeError("Stereo depth is unavailable on this camera")
+        left=p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_B)
+        right=p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_C)
+        stereo=p.create(dai.node.StereoDepth)
+        left.requestOutput((640,400),type=dai.ImgFrame.Type.GRAY8,fps=fps).link(stereo.left)
+        right.requestOutput((640,400),type=dai.ImgFrame.Type.GRAY8,fps=fps).link(stereo.right)
+        depthq=stereo.depth.createOutputQueue(maxSize=1,blocking=False)
+    return rgbq,depthq,controls,supported
+def camera_frame(rgbq,depthq,supported):
+    import numpy as np
+    depth=depthq.get().getFrame() if depthq is not None else None
+    if rgbq is not None:
+        packet=rgbq.get()
+        return packet.getCvFrame(),depth,frame_metadata(packet,supported)
+    preview=cv2.applyColorMap(np.clip(depth.astype(np.float32)*255/5000,0,255).astype(np.uint8),cv2.COLORMAP_TURBO)
+    preview[depth==0]=0
+    return preview,depth,{}
 def frame_metadata(packet, supported):
     return {"lens_position":packet.getLensPosition() if supported else None,"white_balance_k":packet.getColorTemperature(),"exposure_us":int(packet.getExposureTime().total_seconds()*1000000+0.5),"iso":packet.getSensitivity()}
 def apply_exposure(control, settings):
