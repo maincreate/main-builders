@@ -134,11 +134,12 @@ func discoverCameras() ([]cameraInfo,error) {
  return result,nil
 }
 
-func captureCamera(c config,jobID,id string,count int)(string,error){
+func captureCamera(c config,jobID,id string,count int, requestedMode ...string)(string,error){
+ selectedMode:="";if len(requestedMode)>0{selectedMode=requestedMode[0]};if selectedMode!=""&&!validPipelineMode(selectedMode){return "",errors.New("invalid camera pipeline mode")};if !strings.HasPrefix(id,"depthai:")&&selectedMode!=""&&selectedMode!="rgb"{return "",errors.New("depth requires stereo hardware")}
  if !validCameraID(id)||count<1||count>30{return "",errors.New("invalid camera ID or frame count")}
  // Reuse a live session instead of tearing down a camera already in use.
  if !cameraLock.TryLock(){
-  return captureSharedCamera(c,jobID,id,count)
+  return captureSharedCamera(c,jobID,id,count,selectedMode)
  }
  defer cameraLock.Unlock()
  cameraView.Lock();cameraView.generation=0;cameraView.mode="recording";cameraView.id=id;cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{};cameraView.Unlock()
@@ -160,7 +161,7 @@ func captureCamera(c config,jobID,id string,count int)(string,error){
  defer func(){close(stopFrames);<-framesDone}()
  var metadata []byte
  if strings.HasPrefix(id,"depthai:"){
-  settings,e:=cameraSettingsJSON(id);if e!=nil{return "",e}
+  saved,e:=readCameraSettings(id);if e!=nil{return "",e};if selectedMode!=""{saved.PipelineMode=selectedMode};raw,e:=json.Marshal(saved);if e!=nil{return "",e};settings:=string(raw)
   metadata,err=cameraCommand(ctx,cameraPython,"-I","-c",depthaiCameraScript,"capture",strings.TrimPrefix(id,"depthai:"),dir,fmt.Sprint(count),settings).Output()
  }else{
   node:="/dev/"+strings.TrimPrefix(id,"uvc:")
@@ -189,7 +190,7 @@ func captureCamera(c config,jobID,id string,count int)(string,error){
  return fmt.Sprintf("Captured %d JPEG frame(s)",count),nil
 }
 
-func captureSharedCamera(c config,jobID,id string,count int)(string,error){
+func captureSharedCamera(c config,jobID,id string,count int,requestedMode ...string)(string,error){
  started:=time.Now().UTC()
  var last time.Time
  var lens,wb,exposure,iso *int
@@ -209,6 +210,7 @@ func captureSharedCamera(c config,jobID,id string,count int)(string,error){
    time.Sleep(100*time.Millisecond)
   }
   if len(frame)==0{return "",errors.New("Timed out waiting for fresh camera frame")}
+  if len(requestedMode)>0&&requestedMode[0]!=""&&requestedMode[0]!=pipelineMode{return "",errors.New("Active camera session uses a different pipeline mode; stop preview first")}
   if e:=uploadFabricAsset(c,jobID,fmt.Sprintf("frame-%02d.jpg",i),"image/jpeg",frame);e!=nil{return "",e}
   if pipelineMode=="depth"||pipelineMode=="rgb_depth"{if len(depth)==0{return "",errors.New("Depth frame unavailable in active session")};if e:=uploadFabricAsset(c,jobID,fmt.Sprintf("depth-%02d.png",i),"image/png",depth);e!=nil{return "",e}}
   if i+1<count{time.Sleep(time.Second)}
