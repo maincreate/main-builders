@@ -79,12 +79,11 @@ else:
             queue = camera.requestOutput((1280,720), type=dai.ImgFrame.Type.BGR888p, fps=10).createOutputQueue()
             control_queue = camera.inputControl.createInputQueue()
             pipeline.start()
-            control = dai.CameraControl()
-            apply_exposure(control, settings)
-            apply_white_balance(control, settings)
             supported=autofocus_supported(device)
-            apply_focus(control,settings,supported)
-            control_queue.send(control)
+            for apply in (lambda c: apply_exposure(c,settings),lambda c: apply_white_balance(c,settings),lambda c: apply_focus(c,settings,supported)):
+                control = dai.CameraControl()
+                apply(control)
+                control_queue.send(control)
             for _ in range(30):
                 queue.get()
             for i in range(count):
@@ -94,7 +93,7 @@ else:
                     raise RuntimeError("Image write failed")
                 if i+1 < count:
                     time.sleep(1)
-            print("MAINCREATE_JSON:"+json.dumps({"usb_speed":str(device.getUsbSpeed()),"autofocus_supported":supported,"lens_position":packet.getLensPosition(),"white_balance_k":packet.getColorTemperature(),"settings":settings}),flush=True)
+            print("MAINCREATE_JSON:"+json.dumps({"usb_speed":str(device.getUsbSpeed()),"autofocus_supported":supported,**frame_metadata(packet,supported),"settings":settings}),flush=True)
 `
 
 // SDK diagnostics may be printed on stdout. Only accept the explicitly tagged result.
@@ -194,7 +193,7 @@ func captureCamera(c config,jobID,id string,count int)(string,error){
 func captureSharedCamera(c config,jobID,id string,count int)(string,error){
  started:=time.Now().UTC()
  var last time.Time
- var lens,wb *int
+ var lens,wb,exposure,iso *int
  for i:=0;i<count;i++{
   deadline:=time.Now().Add(15*time.Second)
   var frame []byte
@@ -202,7 +201,7 @@ func captureSharedCamera(c config,jobID,id string,count int)(string,error){
    cameraView.Lock()
    active:=cameraView.mode!=""&&cameraView.id==id
    if active&&cameraView.frameAt.After(started)&&cameraView.frameAt.After(last)&&len(cameraView.frame)>4{
-    frame=append([]byte(nil),cameraView.frame...);last=cameraView.frameAt;lens=cameraView.lensPosition;wb=cameraView.whiteBalance
+    frame=append([]byte(nil),cameraView.frame...);last=cameraView.frameAt;lens=cameraView.lensPosition;wb=cameraView.whiteBalance;exposure=cameraView.exposure;iso=cameraView.iso
    }
    cameraView.Unlock()
    if len(frame)>0{break}
@@ -213,7 +212,7 @@ func captureSharedCamera(c config,jobID,id string,count int)(string,error){
   if e:=uploadFabricAsset(c,jobID,fmt.Sprintf("frame-%02d.jpg",i),"image/jpeg",frame);e!=nil{return "",e}
   if i+1<count{time.Sleep(time.Second)}
  }
- report:=map[string]any{"camera_id":id,"frame_count":count,"started_at":started,"finished_at":time.Now().UTC(),"source":"shared_session","backend_metadata":map[string]any{"lens_position":lens,"white_balance_k":wb}}
+ report:=map[string]any{"camera_id":id,"frame_count":count,"started_at":started,"finished_at":time.Now().UTC(),"source":"shared_session","backend_metadata":map[string]any{"lens_position":lens,"white_balance_k":wb,"exposure_us":exposure,"iso":iso}}
  payload,e:=json.Marshal(report);if e!=nil{return "",e};if e=uploadFabricAsset(c,jobID,"camera-report.json","application/json",payload);e!=nil{return "",e}
  return fmt.Sprintf("Captured %d JPEG frame(s) from existing session",count),nil
 }
