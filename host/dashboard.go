@@ -58,6 +58,8 @@ var cameraView struct {
  effectiveFPS int
  recoveryStatus string
  captureAttempt uint64
+ restartRequest uint64
+ diagnostic cameraHostDiagnostic
  metrics captureStats
  frameExpires time.Time
 }
@@ -130,11 +132,11 @@ func dashHistory(w http.ResponseWriter,r *http.Request){
 }
 func dashDevices(w http.ResponseWriter,r *http.Request){d,e:=scanUSBSerial();if e!=nil{http.Error(w,"USB scan failed",503);return};dashJSON(w,d)}
 func dashCameras(w http.ResponseWriter,r *http.Request){
- cameraView.Lock();mode,id:=cameraView.mode,cameraView.id;fps,clients,consumers:=cameraView.captureFPS,cameraView.streamClients,cameraView.captureConsumers;previewError,live:=cameraView.previewError,cameraView.livePreview;requested,effective,recovery:=cameraView.requestedFPS,cameraView.effectiveFPS,cameraView.recoveryStatus;metrics:=cameraView.metrics.snapshot();cameraView.Unlock();recording:=cameraRecordingStatus()
+ cameraView.Lock();mode,id:=cameraView.mode,cameraView.id;fps,clients,consumers:=cameraView.captureFPS,cameraView.streamClients,cameraView.captureConsumers;previewError,live:=cameraView.previewError,cameraView.livePreview;requested,effective,recovery:=cameraView.requestedFPS,cameraView.effectiveFPS,cameraView.recoveryStatus;metrics:=cameraView.metrics.snapshot();diagnostic:=cameraView.diagnostic;cameraView.Unlock();recording:=cameraRecordingStatus()
  // Avoid SDK discovery while the device is booted and in use.
- if mode!=""{cameraDiscoveryCache.Lock();cams:=cameraDiscoveryCache.cameras;cameraDiscoveryCache.Unlock();dashJSON(w,map[string]any{"mode":mode,"id":id,"cameras":cams,"capture_fps":fps,"stream_clients":clients,"capture_consumers":consumers,"error":previewError,"live_preview":live,"requested_fps":requested,"effective_fps":effective,"recovery_status":recovery,"recording":recording,"capture_metrics":metrics});return}
+ if mode!=""{cameraDiscoveryCache.Lock();cams:=cameraDiscoveryCache.cameras;cameraDiscoveryCache.Unlock();dashJSON(w,map[string]any{"mode":mode,"id":id,"cameras":cams,"capture_fps":fps,"stream_clients":clients,"capture_consumers":consumers,"error":previewError,"live_preview":live,"requested_fps":requested,"effective_fps":effective,"recovery_status":recovery,"recording":recording,"capture_metrics":metrics,"host_diagnostic":diagnostic});return}
  cameraDiscoveryCache.Lock();defer cameraDiscoveryCache.Unlock()
- if time.Since(cameraDiscoveryCache.at)<30*time.Second{dashJSON(w,map[string]any{"cameras":cameraDiscoveryCache.cameras,"mode":mode,"error":previewError});return}
+ if time.Since(cameraDiscoveryCache.at)<30*time.Second{dashJSON(w,map[string]any{"cameras":cameraDiscoveryCache.cameras,"mode":mode,"error":previewError,"capture_metrics":metrics,"host_diagnostic":diagnostic});return}
  if !cameraLock.TryLock(){dashJSON(w,map[string]any{"mode":mode,"id":id,"error":previewError,"cameras":cameraDiscoveryCache.cameras,"discovery_pending":true});return};defer cameraLock.Unlock()
  cams,e:=discoverCameras();msg:=previewError;if e!=nil{msg=e.Error();cams=cameraDiscoveryCache.cameras}else{cameraDiscoveryCache.cameras=cams;cameraDiscoveryCache.at=time.Now()}
  dashJSON(w,map[string]any{"cameras":cams,"mode":mode,"error":msg})
@@ -160,7 +162,7 @@ func startCameraPreview(id,action string)error{
  cameraDiscoveryCache.Lock();cameraDiscoveryCache.cameras=cams;cameraDiscoveryCache.at=time.Now();cameraDiscoveryCache.Unlock()
  duration:=5*time.Minute;if action=="snapshot"{duration=45*time.Second}
  ctx,cancel:=context.WithTimeout(context.Background(),duration)
- cameraView.Lock();cameraView.previewSession++;cameraView.metrics=captureStats{};cameraView.captureAttempt=0;cameraView.previewError="";cameraView.recoveryStatus="";cameraView.requestedFPS=0;cameraView.effectiveFPS=0;cameraView.mode="preview";cameraView.livePreview=action=="live";cameraView.stopRequested=false;cameraView.captureFPS=0;cameraView.fpsStart=time.Now();cameraView.fpsFrames=0;cameraView.id=id;cameraView.depth=nil;cameraView.pipelineMode="rgb";cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;cameraView.Unlock()
+ cameraView.Lock();cameraView.previewSession++;cameraView.diagnostic=cameraHostDiagnostic{};cameraView.metrics=captureStats{};cameraView.captureAttempt=0;cameraView.previewError="";cameraView.recoveryStatus="";cameraView.requestedFPS=0;cameraView.effectiveFPS=0;cameraView.mode="preview";cameraView.livePreview=action=="live";cameraView.stopRequested=false;cameraView.captureFPS=0;cameraView.fpsStart=time.Now();cameraView.fpsFrames=0;cameraView.id=id;cameraView.depth=nil;cameraView.pipelineMode="rgb";cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;cameraView.Unlock()
  go func(){
   defer cameraLock.Unlock();defer cancel()
   defer func(){cameraDiscoveryCache.Lock();cameraDiscoveryCache.at=time.Now();cameraDiscoveryCache.Unlock()}()
@@ -192,27 +194,28 @@ func previewFallback(requested,lastGood int)int{if lastGood>0&&lastGood<requeste
 var errPreviewReconfigure=fmt.Errorf("preview configuration changed")
 func runPreview(ctx context.Context,id string,single bool)error{
  requested,mode,e:=previewTarget(id);if e!=nil{return e}
- effective:=requested;failures:=0;lastGood:=0;hardware:=strings.HasPrefix(id,"depthai:")&&mode=="rgb"
+ effective:=requested;failures:=0;hardware:=strings.HasPrefix(id,"depthai:")&&mode=="rgb"
  for ctx.Err()==nil{
   cameraView.Lock();cameraView.captureAttempt++;cameraView.metrics.event(time.Now(),"attempt_started",fmt.Sprintf("target=%d effective=%d hardware=%t",requested,effective,hardware),0);recordCaptureEvent(cameraView.previewSession,"attempt_started",fmt.Sprintf("target=%d effective=%d hardware=%t",requested,effective,hardware));cameraView.requestedFPS=requested;cameraView.effectiveFPS=effective;cameraView.captureFPS=0;cameraView.fpsFrames=0;cameraView.fpsStart=time.Now();cameraView.frame=nil;cameraView.depth=nil;cameraView.frameAt=time.Time{};cameraView.Unlock()
   started:=time.Now()
   e=runPreviewAttempt(ctx,id,single,requested,effective,mode,hardware)
   if e==nil||ctx.Err()!=nil{return e}
   cameraView.Lock();hadFrames:=!cameraView.frameAt.IsZero();cameraView.metrics.event(time.Now(),"attempt_ended",e.Error(),0);recordCaptureEvent(cameraView.previewSession,"attempt_ended",e.Error());cameraView.Unlock();log.Printf("camera preview attempt ended: %s (target=%d effective=%d hardware=%t had_frames=%t): %v",id,requested,effective,hardware,hadFrames,e)
-  if hadFrames&&time.Since(started)>30*time.Second{lastGood=effective}
+  if hadFrames&&time.Since(started)>30*time.Second{failures=0}
+  if e!=errPreviewReconfigure{diag:=collectCameraHostDiagnostic(id);cameraView.Lock();cameraView.diagnostic=diag;recordHostDiagnostic(cameraView.previewSession,diag);cameraView.Unlock()}
   next,nextMode,err:=previewTarget(id);if err!=nil{return err}
   if e==errPreviewReconfigure||next!=requested||nextMode!=mode{
-   if nextMode!=mode{lastGood=0}
    requested,mode=next,nextMode;effective=requested;failures=0;hardware=strings.HasPrefix(id,"depthai:")&&mode=="rgb"
    cameraView.Lock();cameraView.recoveryStatus="Applying camera settings";cameraView.Unlock()
   }else{
    failures++;if single&&!hardware{return e}
-   if hardware&&!hadFrames{hardware=false;cameraView.Lock();cameraView.metrics.event(time.Now(),"encoder_fallback","Hardware encoder did not deliver frames; using host JPEG",0);recordCaptureEvent(cameraView.previewSession,"encoder_fallback","Hardware encoder did not deliver frames; using host JPEG");cameraView.Unlock()}
+   // Transport loss is not evidence that the encoder or FPS is unsupported.
+   if hardware&&!hadFrames&&!isCameraLinkError(e){hardware=false;cameraView.Lock();cameraView.metrics.event(time.Now(),"encoder_fallback","Hardware encoder did not deliver frames; using host JPEG",0);recordCaptureEvent(cameraView.previewSession,"encoder_fallback","Hardware encoder did not deliver frames; using host JPEG");cameraView.Unlock()}
    if failures>=4{return fmt.Errorf("Camera recovery failed at %d FPS: %w",effective,e)}
-   if failures>=2&&strings.HasPrefix(id,"depthai:"){effective=previewFallback(requested,lastGood)}
+   // Retry at the exact requested capture rate; never silently lower FPS.
    cameraView.Lock();cameraView.recoveryStatus=fmt.Sprintf("Recovering camera (%d/3), target %d FPS, using %d FPS: %v",failures,requested,effective,e);cameraView.Unlock()
   }
-  select{case <-ctx.Done():return ctx.Err();case <-time.After(time.Second):}
+  select{case <-ctx.Done():return ctx.Err();case <-time.After(2*time.Second):}
  }
  return ctx.Err()
 }
@@ -220,8 +223,10 @@ func runPreviewAttempt(ctx context.Context,id string,single bool,requested,effec
  ctx,cancel:=context.WithCancel(ctx);defer cancel()
  var cmd *exec.Cmd
  isDepth:=strings.HasPrefix(id,"depthai:")
+ cameraView.Lock();restart:=cameraView.restartRequest;cameraView.Unlock()
  if isDepth{cmd=cameraCommand(ctx,cameraPython,"-I","-c",depthaiPreviewScript,strings.TrimPrefix(id,"depthai:"),cameraSettingsPath(id),strconv.Itoa(requested),strconv.Itoa(effective),mode,strconv.FormatBool(hardware))}else{
  cmd=cameraCommand(ctx,cameraFFmpeg,"-nostdin","-loglevel","error","-f","v4l2","-i","/dev/"+strings.TrimPrefix(id,"uvc:"),"-vf","fps=30,scale=1280:720:force_original_aspect_ratio=decrease","-q:v","4","-f","image2pipe","-vcodec","mjpeg","pipe:1")}
+ if isDepth{cmd.Env=append(cmd.Env,"DEPTHAI_RECONNECT_TIMEOUT=10000")}
  var diagnostic captureLogTail
  diagWriter:=io.MultiWriter(os.Stderr,&diagnostic)
  var pipe io.ReadCloser
@@ -239,9 +244,11 @@ func runPreviewAttempt(ctx context.Context,id string,single bool,requested,effec
  case <-ctx.Done():return
  case <-ticker.C:
   target,currentMode,e:=previewTarget(id);if e==nil&&(target!=requested||currentMode!=mode){reason<-errPreviewReconfigure;cancel();return}
-  cameraView.Lock();at:=cameraView.frameAt;cameraView.Unlock()
+  cameraView.Lock();at:=cameraView.frameAt;restartChanged:=cameraView.restartRequest!=restart;cameraView.Unlock()
+  if restartChanged{reason<-errPreviewReconfigure;cancel();return}
+  firstTimeout,stallTimeout:=cameraWatchdogLimits(isDepth)
   var err error
-  if at.IsZero()&&time.Since(started)>20*time.Second{err=fmt.Errorf("Camera first-frame timeout (20 seconds)")}else if !at.IsZero()&&time.Since(at)>5*time.Second{err=fmt.Errorf("Camera stalled (no frames for 5 seconds)")}
+  if at.IsZero()&&time.Since(started)>firstTimeout{err=fmt.Errorf("Camera first-frame timeout (%s)",firstTimeout)}else if !at.IsZero()&&time.Since(at)>stallTimeout{err=fmt.Errorf("Camera stalled (no frames for %s)",stallTimeout)}else if isDepth&&!at.IsZero()&&time.Since(at)>2*time.Second{cameraView.Lock();cameraView.recoveryStatus="Waiting for DepthAI reconnect";cameraView.Unlock()}
   if err!=nil{reason<-err;cancel();return}
  }}}()
  reader:=bufio.NewReaderSize(pipe,128*1024)
@@ -276,8 +283,12 @@ def settings():
     try:
         with open(settings_path) as f: return json.load(f)
     except FileNotFoundError: return {"mode":"auto","exposure_us":2500,"iso":100,"compensation":0}
-devices=[d for d in dai.Device.getAllAvailableDevices() if d.deviceId==target]
-if len(devices)!=1: raise RuntimeError("Camera unavailable")
+discovery_deadline=time.monotonic()+15
+while True:
+    devices=[d for d in dai.Device.getAllAvailableDevices() if d.deviceId==target]
+    if len(devices)==1: break
+    if time.monotonic()>=discovery_deadline: raise RuntimeError("Camera unavailable after rediscovery")
+    time.sleep(0.5)
 with dai.Device(devices[0]) as device:
     with dai.Pipeline(device) as p:
         previous=settings()
