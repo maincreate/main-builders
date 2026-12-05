@@ -194,7 +194,7 @@ func runPreview(ctx context.Context,id string,single bool)error{
  requested,mode,e:=previewTarget(id);if e!=nil{return e}
  effective:=requested;failures:=0;lastGood:=0;hardware:=strings.HasPrefix(id,"depthai:")&&mode=="rgb"
  for ctx.Err()==nil{
-  cameraView.Lock();cameraView.captureAttempt++;cameraView.requestedFPS=requested;cameraView.effectiveFPS=effective;cameraView.captureFPS=0;cameraView.fpsFrames=0;cameraView.fpsStart=time.Now();cameraView.frame=nil;cameraView.depth=nil;cameraView.frameAt=time.Time{};cameraView.Unlock()
+  cameraView.Lock();cameraView.captureAttempt++;cameraView.metrics.event(time.Now(),"attempt_started",fmt.Sprintf("target=%d effective=%d hardware=%t",requested,effective,hardware),0);recordCaptureEvent(cameraView.previewSession,"attempt_started",fmt.Sprintf("target=%d effective=%d hardware=%t",requested,effective,hardware));cameraView.requestedFPS=requested;cameraView.effectiveFPS=effective;cameraView.captureFPS=0;cameraView.fpsFrames=0;cameraView.fpsStart=time.Now();cameraView.frame=nil;cameraView.depth=nil;cameraView.frameAt=time.Time{};cameraView.Unlock()
   started:=time.Now()
   e=runPreviewAttempt(ctx,id,single,requested,effective,mode,hardware)
   if e==nil||ctx.Err()!=nil{return e}
@@ -216,19 +216,21 @@ func runPreview(ctx context.Context,id string,single bool)error{
  }
  return ctx.Err()
 }
-func runPreviewAttempt(ctx context.Context,id string,single bool,requested,effective int,mode string,hardware bool)error{
+func runPreviewAttempt(ctx context.Context,id string,single bool,requested,effective int,mode string,hardware bool)(result error){
  ctx,cancel:=context.WithCancel(ctx);defer cancel()
  var cmd *exec.Cmd
  isDepth:=strings.HasPrefix(id,"depthai:")
  if isDepth{cmd=cameraCommand(ctx,cameraPython,"-I","-c",depthaiPreviewScript,strings.TrimPrefix(id,"depthai:"),cameraSettingsPath(id),strconv.Itoa(requested),strconv.Itoa(effective),mode,strconv.FormatBool(hardware))}else{
  cmd=cameraCommand(ctx,cameraFFmpeg,"-nostdin","-loglevel","error","-f","v4l2","-i","/dev/"+strings.TrimPrefix(id,"uvc:"),"-vf","fps=30,scale=1280:720:force_original_aspect_ratio=decrease","-q:v","4","-f","image2pipe","-vcodec","mjpeg","pipe:1")}
+ var diagnostic captureLogTail
+ diagWriter:=io.MultiWriter(os.Stderr,&diagnostic)
  var pipe io.ReadCloser
  var writer *os.File
  var e error
- if isDepth{pipeFile,w,err:=os.Pipe();if err!=nil{return err};pipe=pipeFile;writer=w;cmd.ExtraFiles=[]*os.File{writer};cmd.Stdout=os.Stderr}else{pipe,e=cmd.StdoutPipe();if e!=nil{return e}}
+ if isDepth{pipeFile,w,err:=os.Pipe();if err!=nil{return err};pipe=pipeFile;writer=w;cmd.ExtraFiles=[]*os.File{writer};cmd.Stdout=diagWriter}else{pipe,e=cmd.StdoutPipe();if e!=nil{return e}}
  defer pipe.Close();if writer!=nil{defer writer.Close()}
- cmd.Stderr=os.Stderr
- if e=cmd.Start();e!=nil{return e};if writer!=nil{_ = writer.Close()};defer func(){_ = cmd.Process.Kill();_ = cmd.Wait()}()
+ cmd.Stderr=diagWriter
+ if e=cmd.Start();e!=nil{return e};if writer!=nil{_ = writer.Close()};defer func(){_ = cmd.Process.Kill();_ = cmd.Wait();if result!=nil&&result!=errPreviewReconfigure{if tail:=diagnostic.text();tail!=""{result=fmt.Errorf("%w; camera SDK: %s",result,tail)}}}()
  watchDone:=make(chan struct{});defer close(watchDone)
  reason:=make(chan error,1)
  started:=time.Now()
@@ -296,7 +298,7 @@ with dai.Device(devices[0]) as device:
             depthq=None
             controls=camera.inputControl.createInputQueue()
         else:
-            rgbq,depthq,controls,supported=configure_pipeline(p,device,previous,target_fps)
+            rgbq,depthq,controls,supported=configure_pipeline(p,device,previous,target_fps,8,requested_mode!="rgb_depth")
         p.start()
         previous_write_ms=0.0
         check_at=0.0

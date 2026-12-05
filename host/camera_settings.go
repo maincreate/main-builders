@@ -47,7 +47,7 @@ def apply_white_balance(control, settings):
         control.setManualWhiteBalance(settings["white_balance_k"])
     else:
         control.setAutoWhiteBalanceMode(dai.CameraControl.AutoWhiteBalanceMode.AUTO)
-def configure_pipeline(p, device, settings, fps):
+def configure_pipeline(p, device, settings, fps, queue_size=1, queue_blocking=False):
     mode=settings.get("pipeline_mode","rgb")
     sockets={c.socket for c in device.getConnectedCameraFeatures()}
     supported=autofocus_supported(device)
@@ -57,7 +57,7 @@ def configure_pipeline(p, device, settings, fps):
         apply_exposure(camera.initialControl,settings)
         apply_focus(camera.initialControl,settings,supported)
         apply_white_balance(camera.initialControl,settings)
-        rgbq=camera.requestOutput((1280,720),type=dai.ImgFrame.Type.BGR888p,fps=fps).createOutputQueue(maxSize=1,blocking=False)
+        rgbq=camera.requestOutput((1280,720),type=dai.ImgFrame.Type.BGR888p,fps=fps).createOutputQueue(maxSize=queue_size,blocking=queue_blocking)
         controls=camera.inputControl.createInputQueue()
     if mode in ("depth","rgb_depth"):
         if not {dai.CameraBoardSocket.CAM_B,dai.CameraBoardSocket.CAM_C}.issubset(sockets):
@@ -67,7 +67,7 @@ def configure_pipeline(p, device, settings, fps):
         stereo=p.create(dai.node.StereoDepth)
         left.requestOutput((640,400),type=dai.ImgFrame.Type.GRAY8,fps=fps).link(stereo.left)
         right.requestOutput((640,400),type=dai.ImgFrame.Type.GRAY8,fps=fps).link(stereo.right)
-        depthq=stereo.depth.createOutputQueue(maxSize=1,blocking=False)
+        depthq=stereo.depth.createOutputQueue(maxSize=queue_size,blocking=queue_blocking)
     return rgbq,depthq,controls,supported
 def camera_frame(rgbq,depthq,supported):
     import numpy as np
