@@ -9,7 +9,7 @@ func expireRecordingLocked(now time.Time){
  r:=recorder.Current;if r==nil{return};if r.End.IsZero()&&!now.Before(r.Deadline){r.End=r.Deadline;r.Reason="duration_elapsed"}
  if !r.End.IsZero()&&now.Sub(r.End)>recordingRetention{recorder.Current=nil}
 }
-func stopRecordingLocked(r *cameraRecording,why string,now time.Time){if r.End.IsZero(){r.End=now;r.Reason=why}}
+func stopRecordingLocked(r *cameraRecording,why string,now time.Time){if r.End.IsZero(){r.End=now;r.Reason=why;time.AfterFunc(recordingRetention+time.Second,func(){recorder.Lock();defer recorder.Unlock();expireRecordingLocked(time.Now())})}}
 func finishRecordingSession(session uint64,why string){recorder.Lock();defer recorder.Unlock();if r:=recorder.Current;r!=nil&&r.Session==session{stopRecordingLocked(r,why,time.Now())}}
 func recordPreviewFrame(session uint64,id string,b []byte,at time.Time,mode string){
  recorder.Lock();defer recorder.Unlock();expireRecordingLocked(at);r:=recorder.Current
