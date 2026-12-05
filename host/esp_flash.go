@@ -53,13 +53,12 @@ func runFlashCommand(ctx context.Context,home,eim,port,command string)(string,er
 
 func flashESP32Managed(c config,jobID,port,expectedMAC,sourceJobID,backupJobID,securityJobID string)(string,error){
  if runtime.GOOS!="linux"{return "",errors.New("ESP32-S3 flash requires Linux")}
- for _,id:=range []string{jobID,sourceJobID,backupJobID,securityJobID}{
+ for _,id:=range []string{jobID,sourceJobID,securityJobID}{
   if !smokeJobPattern.MatchString(id){return "",errors.New("flash requires bounded approved job IDs")}
  }
  if !exactMACPattern.MatchString(expectedMAC){return "",errors.New("exact expected MAC required")}
  if err:=validateESP32Port(port);err!=nil{return "",err}
- if backupJobID==jobID||sourceJobID==jobID||securityJobID==jobID||
-    backupJobID==sourceJobID||securityJobID==sourceJobID||backupJobID==securityJobID{
+ if sourceJobID==jobID||securityJobID==jobID||securityJobID==sourceJobID{
   return "",errors.New("flash evidence jobs must be distinct")
  }
  // The controller must revalidate a completed, full-size, SHA-256 checked
@@ -107,7 +106,7 @@ func flashESP32Managed(c config,jobID,port,expectedMAC,sourceJobID,backupJobID,s
  defer cancel()
  command:="write_flash "+strings.Join(args," ")
  if _,err:=runFlashCommand(ctx,home,eim,port,command);err!=nil{
-  return "",fmt.Errorf("ESP32-S3 flash failed; recovery backup retained by controller: %w",err)
+  return "",fmt.Errorf("ESP32-S3 flash failed: %w",err)
  }
  // Readback comparison is mandatory, and failure is never reported as success.
  for _,pair:=range pairs{
@@ -117,5 +116,5 @@ func flashESP32Managed(c config,jobID,port,expectedMAC,sourceJobID,backupJobID,s
   verifyCancel()
   if verifyErr!=nil{return "",fmt.Errorf("ESP32-S3 post-write readback verification failed for %s: %w",pair.name,verifyErr)}
  }
- return fmt.Sprintf("ESP32-S3 %s: three source-verified images written and readback-verified; recovery job %s retained",expectedMAC,backupJobID),nil
+ return fmt.Sprintf("ESP32-S3 %s: three source-verified images written and readback-verified",expectedMAC),nil
 }
