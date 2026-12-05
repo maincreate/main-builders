@@ -2,8 +2,8 @@ package main
 import("encoding/json";"errors";"fmt";"strconv";"sync";"time")
 const recordingMaxBytes=256*1024*1024
 const recordingRetention=10*time.Minute
-type recordingEvent struct{JobID string `json:"job_id"`;Kind string `json:"kind"`;At time.Time `json:"at"`}
-type cameraRecording struct{ID,CameraID string;Session uint64;FPS int;Start,Deadline,End time.Time;Reason string;Frames []liveSample;Bytes int;Events []recordingEvent}
+type recordingEvent struct{JobID string `json:"job_id"`;Kind string `json:"kind"`;At time.Time `json:"at"`;NextFrameIndex int `json:"next_frame_index"`}
+type cameraRecording struct{ID,CameraID string;Session uint64;FPS int;Start,Deadline,End,NextFrameAt time.Time;Reason string;Frames []liveSample;Bytes int;Events []recordingEvent}
 var recorder struct{sync.Mutex;Current *cameraRecording}
 func expireRecordingLocked(now time.Time){
  r:=recorder.Current;if r==nil{return};if r.End.IsZero()&&!now.Before(r.Deadline){r.End=r.Deadline;r.Reason="duration_elapsed"}
@@ -14,11 +14,12 @@ func finishRecordingSession(session uint64,why string){recorder.Lock();defer rec
 func recordPreviewFrame(session uint64,id string,b []byte,at time.Time,mode string){
  recorder.Lock();defer recorder.Unlock();expireRecordingLocked(at);r:=recorder.Current
  if r==nil||!r.End.IsZero()||r.Session!=session||r.CameraID!=id{return}
- if len(r.Frames)>0&&at.Sub(r.Frames[len(r.Frames)-1].At)<time.Second/time.Duration(r.FPS){return}
+ interval:=time.Second/time.Duration(r.FPS);if !r.NextFrameAt.IsZero()&&at.Add(2*time.Millisecond).Before(r.NextFrameAt){return}
+ if r.NextFrameAt.IsZero()||at.Sub(r.NextFrameAt)>interval{r.NextFrameAt=at.Add(interval)}else{r.NextFrameAt=r.NextFrameAt.Add(interval)}
  if len(b)>recordingMaxBytes-r.Bytes{stopRecordingLocked(r,"byte_limit",at);return}
  r.Frames=append(r.Frames,liveSample{b,at,mode});r.Bytes+=len(b)
 }
-func recordFlashEvent(jobID,kind string){recorder.Lock();defer recorder.Unlock();now:=time.Now();expireRecordingLocked(now);if r:=recorder.Current;r!=nil&&r.End.IsZero()&&len(r.Events)<100{r.Events=append(r.Events,recordingEvent{jobID,kind,now.UTC()})}}
+func recordFlashEvent(jobID,kind string){recorder.Lock();defer recorder.Unlock();now:=time.Now();expireRecordingLocked(now);if r:=recorder.Current;r!=nil&&r.End.IsZero()&&len(r.Events)<100{r.Events=append(r.Events,recordingEvent{jobID,kind,now.UTC(),len(r.Frames)})}}
 func recordingReport(r *cameraRecording)map[string]any{
  var first,last time.Time;if len(r.Frames)>0{first=r.Frames[0].At;last=r.Frames[len(r.Frames)-1].At}
  return map[string]any{"recording_id":r.ID,"camera_id":r.CameraID,"requested_fps":r.FPS,"started_at":r.Start,"deadline":r.Deadline,"ended_at":r.End,"end_reason":r.Reason,"active":r.End.IsZero(),"frame_count":len(r.Frames),"first_frame_at":first,"last_frame_at":last,"bytes":r.Bytes,"byte_limit":recordingMaxBytes,"events":append([]recordingEvent(nil),r.Events...),"retention_seconds":int(recordingRetention.Seconds())}
