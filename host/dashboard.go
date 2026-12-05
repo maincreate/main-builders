@@ -57,6 +57,8 @@ var cameraView struct {
  requestedFPS int
  effectiveFPS int
  recoveryStatus string
+ captureAttempt uint64
+ metrics captureStats
  frameExpires time.Time
 }
 func dashHeartbeat(){dashboardState.Lock();dashboardState.heartbeat=time.Now();dashboardState.Unlock()}
@@ -128,9 +130,9 @@ func dashHistory(w http.ResponseWriter,r *http.Request){
 }
 func dashDevices(w http.ResponseWriter,r *http.Request){d,e:=scanUSBSerial();if e!=nil{http.Error(w,"USB scan failed",503);return};dashJSON(w,d)}
 func dashCameras(w http.ResponseWriter,r *http.Request){
- cameraView.Lock();mode,id:=cameraView.mode,cameraView.id;fps,clients,consumers:=cameraView.captureFPS,cameraView.streamClients,cameraView.captureConsumers;previewError,live:=cameraView.previewError,cameraView.livePreview;requested,effective,recovery:=cameraView.requestedFPS,cameraView.effectiveFPS,cameraView.recoveryStatus;cameraView.Unlock();recording:=cameraRecordingStatus()
+ cameraView.Lock();mode,id:=cameraView.mode,cameraView.id;fps,clients,consumers:=cameraView.captureFPS,cameraView.streamClients,cameraView.captureConsumers;previewError,live:=cameraView.previewError,cameraView.livePreview;requested,effective,recovery:=cameraView.requestedFPS,cameraView.effectiveFPS,cameraView.recoveryStatus;metrics:=cameraView.metrics.snapshot();cameraView.Unlock();recording:=cameraRecordingStatus()
  // Avoid SDK discovery while the device is booted and in use.
- if mode!=""{cameraDiscoveryCache.Lock();cams:=cameraDiscoveryCache.cameras;cameraDiscoveryCache.Unlock();dashJSON(w,map[string]any{"mode":mode,"id":id,"cameras":cams,"capture_fps":fps,"stream_clients":clients,"capture_consumers":consumers,"error":previewError,"live_preview":live,"requested_fps":requested,"effective_fps":effective,"recovery_status":recovery,"recording":recording});return}
+ if mode!=""{cameraDiscoveryCache.Lock();cams:=cameraDiscoveryCache.cameras;cameraDiscoveryCache.Unlock();dashJSON(w,map[string]any{"mode":mode,"id":id,"cameras":cams,"capture_fps":fps,"stream_clients":clients,"capture_consumers":consumers,"error":previewError,"live_preview":live,"requested_fps":requested,"effective_fps":effective,"recovery_status":recovery,"recording":recording,"capture_metrics":metrics});return}
  cameraDiscoveryCache.Lock();defer cameraDiscoveryCache.Unlock()
  if time.Since(cameraDiscoveryCache.at)<30*time.Second{dashJSON(w,map[string]any{"cameras":cameraDiscoveryCache.cameras,"mode":mode,"error":previewError});return}
  if !cameraLock.TryLock(){dashJSON(w,map[string]any{"mode":mode,"id":id,"error":previewError,"cameras":cameraDiscoveryCache.cameras,"discovery_pending":true});return};defer cameraLock.Unlock()
@@ -158,7 +160,7 @@ func startCameraPreview(id,action string)error{
  cameraDiscoveryCache.Lock();cameraDiscoveryCache.cameras=cams;cameraDiscoveryCache.at=time.Now();cameraDiscoveryCache.Unlock()
  duration:=5*time.Minute;if action=="snapshot"{duration=45*time.Second}
  ctx,cancel:=context.WithTimeout(context.Background(),duration)
- cameraView.Lock();cameraView.previewSession++;cameraView.previewError="";cameraView.recoveryStatus="";cameraView.requestedFPS=0;cameraView.effectiveFPS=0;cameraView.mode="preview";cameraView.livePreview=action=="live";cameraView.stopRequested=false;cameraView.captureFPS=0;cameraView.fpsStart=time.Now();cameraView.fpsFrames=0;cameraView.id=id;cameraView.depth=nil;cameraView.pipelineMode="rgb";cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;cameraView.Unlock()
+ cameraView.Lock();cameraView.previewSession++;cameraView.metrics=captureStats{};cameraView.captureAttempt=0;cameraView.previewError="";cameraView.recoveryStatus="";cameraView.requestedFPS=0;cameraView.effectiveFPS=0;cameraView.mode="preview";cameraView.livePreview=action=="live";cameraView.stopRequested=false;cameraView.captureFPS=0;cameraView.fpsStart=time.Now();cameraView.fpsFrames=0;cameraView.id=id;cameraView.depth=nil;cameraView.pipelineMode="rgb";cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;cameraView.Unlock()
  go func(){
   defer cameraLock.Unlock();defer cancel()
   defer func(){cameraDiscoveryCache.Lock();cameraDiscoveryCache.at=time.Now();cameraDiscoveryCache.Unlock()}()
@@ -169,11 +171,11 @@ func startCameraPreview(id,action string)error{
 }
 // A published frame is immutable. Readers copy slice headers under the lock,
 // then send outside it so a slow browser cannot block capture.
-type previewMeta struct { Lens *int `json:"lens_position"`; WB *int `json:"white_balance_k"`; Exposure *int `json:"exposure_us"`; ISO *int `json:"iso"`; PipelineMode string `json:"pipeline_mode"` }
+type previewMeta struct { Lens *int `json:"lens_position"`; WB *int `json:"white_balance_k"`; Exposure *int `json:"exposure_us"`; ISO *int `json:"iso"`; PipelineMode string `json:"pipeline_mode"`; NativeSequence *int64 `json:"native_sequence"`; DeviceTimeMS *float64 `json:"device_time_ms"`; USB string `json:"usb_speed"`; Encoder string `json:"encoder"`; SensorFPS float64 `json:"sensor_fps"`; EncodeMS float64 `json:"host_encode_ms"`; PipeWriteMS float64 `json:"previous_pipe_write_ms"` }
 func publishPreview(b,depth []byte,meta previewMeta){
  cameraView.Lock();defer cameraView.Unlock()
  cameraView.frame=b;cameraView.depth=depth;cameraView.pipelineMode=meta.PipelineMode;if cameraView.pipelineMode==""{cameraView.pipelineMode="rgb"}
- cameraView.lensPosition=meta.Lens;cameraView.whiteBalance=meta.WB;cameraView.exposure=meta.Exposure;cameraView.iso=meta.ISO;cameraView.frameAt=time.Now();cameraView.sequence++;recordPreviewFrame(cameraView.previewSession,cameraView.id,b,cameraView.frameAt,cameraView.pipelineMode)
+ cameraView.lensPosition=meta.Lens;cameraView.whiteBalance=meta.WB;cameraView.exposure=meta.Exposure;cameraView.iso=meta.ISO;cameraView.frameAt=time.Now();cameraView.sequence++;cameraView.metrics.observe(cameraView.frameAt,meta,len(b),cameraView.effectiveFPS,cameraView.captureAttempt);recordPreviewFrameMeasured(cameraView.previewSession,cameraView.id,b,cameraView.frameAt,cameraView.pipelineMode,meta,cameraView.effectiveFPS,cameraView.captureAttempt)
  cameraView.fpsFrames++;if elapsed:=time.Since(cameraView.fpsStart);elapsed>=time.Second{cameraView.captureFPS=float64(cameraView.fpsFrames)/elapsed.Seconds();cameraView.fpsStart=time.Now();cameraView.fpsFrames=0}
 }
 func readPreviewPacket(r io.Reader)([]byte,error){var n uint32;if e:=binary.Read(r,binary.BigEndian,&n);e!=nil{return nil,e};if n>4*1024*1024{return nil,fmt.Errorf("preview packet too large")};b:=make([]byte,n);_,e:=io.ReadFull(r,b);return b,e}
@@ -190,21 +192,22 @@ func previewFallback(requested,lastGood int)int{if lastGood>0&&lastGood<requeste
 var errPreviewReconfigure=fmt.Errorf("preview configuration changed")
 func runPreview(ctx context.Context,id string,single bool)error{
  requested,mode,e:=previewTarget(id);if e!=nil{return e}
- effective:=requested;failures:=0;lastGood:=0
+ effective:=requested;failures:=0;lastGood:=0;hardware:=strings.HasPrefix(id,"depthai:")&&mode=="rgb"
  for ctx.Err()==nil{
-  cameraView.Lock();cameraView.requestedFPS=requested;cameraView.effectiveFPS=effective;cameraView.captureFPS=0;cameraView.fpsFrames=0;cameraView.fpsStart=time.Now();cameraView.frame=nil;cameraView.depth=nil;cameraView.frameAt=time.Time{};cameraView.Unlock()
+  cameraView.Lock();cameraView.captureAttempt++;cameraView.metrics.event(time.Now(),"attempt_started",fmt.Sprintf("target=%d effective=%d hardware=%t",requested,effective,hardware),0);recordCaptureEvent(cameraView.previewSession,"attempt_started",fmt.Sprintf("target=%d effective=%d hardware=%t",requested,effective,hardware));cameraView.requestedFPS=requested;cameraView.effectiveFPS=effective;cameraView.captureFPS=0;cameraView.fpsFrames=0;cameraView.fpsStart=time.Now();cameraView.frame=nil;cameraView.depth=nil;cameraView.frameAt=time.Time{};cameraView.Unlock()
   started:=time.Now()
-  e=runPreviewAttempt(ctx,id,single,requested,effective,mode)
+  e=runPreviewAttempt(ctx,id,single,requested,effective,mode,hardware)
   if e==nil||ctx.Err()!=nil{return e}
-  cameraView.Lock();hadFrames:=!cameraView.frameAt.IsZero();cameraView.Unlock()
+  cameraView.Lock();hadFrames:=!cameraView.frameAt.IsZero();cameraView.metrics.event(time.Now(),"attempt_ended",e.Error(),0);recordCaptureEvent(cameraView.previewSession,"attempt_ended",e.Error());cameraView.Unlock();log.Printf("camera preview attempt ended: %s (target=%d effective=%d hardware=%t had_frames=%t): %v",id,requested,effective,hardware,hadFrames,e)
   if hadFrames&&time.Since(started)>30*time.Second{lastGood=effective}
   next,nextMode,err:=previewTarget(id);if err!=nil{return err}
   if e==errPreviewReconfigure||next!=requested||nextMode!=mode{
    if nextMode!=mode{lastGood=0}
-   requested,mode=next,nextMode;effective=requested;failures=0
+   requested,mode=next,nextMode;effective=requested;failures=0;hardware=strings.HasPrefix(id,"depthai:")&&mode=="rgb"
    cameraView.Lock();cameraView.recoveryStatus="Applying camera settings";cameraView.Unlock()
   }else{
-   failures++;if single{return e}
+   failures++;if single&&!hardware{return e}
+   if hardware&&!hadFrames{hardware=false;cameraView.Lock();cameraView.metrics.event(time.Now(),"encoder_fallback","Hardware encoder did not deliver frames; using host JPEG",0);recordCaptureEvent(cameraView.previewSession,"encoder_fallback","Hardware encoder did not deliver frames; using host JPEG");cameraView.Unlock()}
    if failures>=4{return fmt.Errorf("Camera recovery failed at %d FPS: %w",effective,e)}
    if failures>=2&&strings.HasPrefix(id,"depthai:"){effective=previewFallback(requested,lastGood)}
    cameraView.Lock();cameraView.recoveryStatus=fmt.Sprintf("Recovering camera (%d/3), target %d FPS, using %d FPS: %v",failures,requested,effective,e);cameraView.Unlock()
@@ -213,19 +216,21 @@ func runPreview(ctx context.Context,id string,single bool)error{
  }
  return ctx.Err()
 }
-func runPreviewAttempt(ctx context.Context,id string,single bool,requested,effective int,mode string)error{
+func runPreviewAttempt(ctx context.Context,id string,single bool,requested,effective int,mode string,hardware bool)(result error){
  ctx,cancel:=context.WithCancel(ctx);defer cancel()
  var cmd *exec.Cmd
  isDepth:=strings.HasPrefix(id,"depthai:")
- if isDepth{cmd=cameraCommand(ctx,cameraPython,"-I","-c",depthaiPreviewScript,strings.TrimPrefix(id,"depthai:"),cameraSettingsPath(id),strconv.Itoa(requested),strconv.Itoa(effective),mode)}else{
+ if isDepth{cmd=cameraCommand(ctx,cameraPython,"-I","-c",depthaiPreviewScript,strings.TrimPrefix(id,"depthai:"),cameraSettingsPath(id),strconv.Itoa(requested),strconv.Itoa(effective),mode,strconv.FormatBool(hardware))}else{
  cmd=cameraCommand(ctx,cameraFFmpeg,"-nostdin","-loglevel","error","-f","v4l2","-i","/dev/"+strings.TrimPrefix(id,"uvc:"),"-vf","fps=30,scale=1280:720:force_original_aspect_ratio=decrease","-q:v","4","-f","image2pipe","-vcodec","mjpeg","pipe:1")}
+ var diagnostic captureLogTail
+ diagWriter:=io.MultiWriter(os.Stderr,&diagnostic)
  var pipe io.ReadCloser
  var writer *os.File
  var e error
- if isDepth{pipeFile,w,err:=os.Pipe();if err!=nil{return err};pipe=pipeFile;writer=w;cmd.ExtraFiles=[]*os.File{writer};cmd.Stdout=os.Stderr}else{pipe,e=cmd.StdoutPipe();if e!=nil{return e}}
+ if isDepth{pipeFile,w,err:=os.Pipe();if err!=nil{return err};pipe=pipeFile;writer=w;cmd.ExtraFiles=[]*os.File{writer};cmd.Stdout=diagWriter}else{pipe,e=cmd.StdoutPipe();if e!=nil{return e}}
  defer pipe.Close();if writer!=nil{defer writer.Close()}
- cmd.Stderr=os.Stderr
- if e=cmd.Start();e!=nil{return e};if writer!=nil{_ = writer.Close()};defer func(){_ = cmd.Process.Kill();_ = cmd.Wait()}()
+ cmd.Stderr=diagWriter
+ if e=cmd.Start();e!=nil{return e};if writer!=nil{_ = writer.Close()};defer func(){_ = cmd.Process.Kill();_ = cmd.Wait();if result!=nil&&result!=errPreviewReconfigure{if tail:=diagnostic.text();tail!=""{result=fmt.Errorf("%w; camera SDK: %s",result,tail)}}}()
  watchDone:=make(chan struct{});defer close(watchDone)
  reason:=make(chan error,1)
  started:=time.Now()
@@ -259,8 +264,9 @@ func dashStream(w http.ResponseWriter,r *http.Request){
  }}
 }
 const depthaiPreviewScript = depthaiExposureScript + `
-import sys, os, json, struct, cv2, depthai as dai
-target,settings_path,requested_fps,effective_fps,requested_mode=sys.argv[1:]
+import sys, os, json, struct, time, cv2, depthai as dai
+target,settings_path,requested_fps,effective_fps,requested_mode,hardware_arg=sys.argv[1:]
+hardware=hardware_arg=="true" and requested_mode=="rgb"
 requested_fps,effective_fps=int(requested_fps),int(effective_fps)
 frame_pipe=os.fdopen(3,"wb")
 def emit(data):
@@ -276,35 +282,86 @@ with dai.Device(devices[0]) as device:
     with dai.Pipeline(device) as p:
         previous=settings()
         target_fps=effective_fps
-        rgbq,depthq,controls,supported=configure_pipeline(p,device,previous,target_fps)
+        usb_speed=str(device.getUsbSpeed())
+        if hardware:
+            camera=p.create(dai.node.Camera).build(dai.CameraBoardSocket.CAM_A)
+            supported=autofocus_supported(device)
+            apply_exposure(camera.initialControl,previous)
+            apply_focus(camera.initialControl,previous,supported)
+            apply_white_balance(camera.initialControl,previous)
+            output=camera.requestOutput((1280,720),type=dai.ImgFrame.Type.NV12,fps=target_fps)
+            encoder=p.create(dai.node.VideoEncoder)
+            encoder.setDefaultProfilePreset(target_fps,dai.VideoEncoderProperties.Profile.MJPEG)
+            encoder.setQuality(80)
+            output.link(encoder.input)
+            rgbq=encoder.out.createOutputQueue(maxSize=16,blocking=True)
+            depthq=None
+            controls=camera.inputControl.createInputQueue()
+        else:
+            rgbq,depthq,controls,supported=configure_pipeline(p,device,previous,target_fps,8,requested_mode!="rgb_depth")
         p.start()
-        for _ in range(10): camera_frame(rgbq,depthq,supported)
+        previous_write_ms=0.0
+        check_at=0.0
+        # Do not discard bursts of frames on every sensor setting update.
         while True:
-            current=settings()
-            if current.get("pipeline_mode","rgb") != requested_mode or (current.get("preview_fps") or 5) != requested_fps:
-                break
-            if current != previous:
-                if controls is not None:
-                    control=dai.CameraControl()
-                    apply_exposure(control,current)
-                    apply_focus(control,current,supported)
-                    apply_white_balance(control,current)
-                    controls.send(control)
-                previous=current
-                for _ in range(5): camera_frame(rgbq,depthq,supported)
-            frame,depth,meta=camera_frame(rgbq,depthq,supported)
-            meta["pipeline_mode"]=current.get("pipeline_mode","rgb")
-            ok,jpeg=cv2.imencode(".jpg",frame,[cv2.IMWRITE_JPEG_QUALITY,80])
-            if not ok: continue
+            now=time.monotonic()
+            if now>=check_at:
+                current=settings()
+                check_at=now+0.25
+                if current.get("pipeline_mode","rgb") != requested_mode or (current.get("preview_fps") or 5) != requested_fps:
+                    break
+                if current != previous:
+                    if controls is not None:
+                        control=dai.CameraControl()
+                        apply_exposure(control,current)
+                        apply_focus(control,current,supported)
+                        apply_white_balance(control,current)
+                        controls.send(control)
+                    previous=current
+            if hardware:
+                packet=rgbq.get()
+                meta=frame_metadata(packet,supported)
+                jpeg=packet.getData().tobytes()
+                depth=None
+                encode_ms=0.0
+            else:
+                import numpy as np
+                depthpacket=depthq.get() if depthq is not None else None
+                depth=depthpacket.getFrame() if depthpacket is not None else None
+                if rgbq is not None:
+                    packet=rgbq.get()
+                    frame=packet.getCvFrame()
+                    meta=frame_metadata(packet,supported)
+                else:
+                    packet=depthpacket
+                    frame=cv2.applyColorMap(np.clip(depth.astype(np.float32)*255/5000,0,255).astype(np.uint8),cv2.COLORMAP_TURBO)
+                    frame[depth==0]=0
+                    meta={}
+                encode_start=time.monotonic()
+                ok,encoded=cv2.imencode(".jpg",frame,[cv2.IMWRITE_JPEG_QUALITY,80])
+                if not ok: raise RuntimeError("JPEG encode failed")
+                jpeg=encoded.tobytes()
+                encode_ms=(time.monotonic()-encode_start)*1000
+            meta["pipeline_mode"]=requested_mode
+            meta["native_sequence"]=int(packet.getSequenceNum())
+            meta["device_time_ms"]=packet.getTimestampDevice().total_seconds()*1000
+            meta["usb_speed"]=usb_speed
+            meta["encoder"]="device_mjpeg" if hardware else "host_jpeg"
+            meta["host_encode_ms"]=encode_ms
+            meta["previous_pipe_write_ms"]=previous_write_ms
+            try: meta["sensor_fps"]=float(packet.getFps())
+            except (AttributeError,RuntimeError): pass
             png=b""
             if depth is not None:
                 ok,encoded=cv2.imencode(".png",depth,[cv2.IMWRITE_PNG_COMPRESSION,1])
                 if not ok: raise RuntimeError("Depth encode failed")
                 png=encoded.tobytes()
+            write_start=time.monotonic()
             emit(json.dumps(meta).encode())
-            emit(jpeg.tobytes())
+            emit(jpeg)
             emit(png)
             frame_pipe.flush()
+            previous_write_ms=(time.monotonic()-write_start)*1000
 `
 func startDashboard() func(){
  addr:=getenv("MAIN_HOST_DASHBOARD_ADDR","0.0.0.0:8080")

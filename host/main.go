@@ -23,7 +23,7 @@ import (
  "time"
 )
 
-const version="0.8.33"
+const version="0.8.34"
 var nativeFabricCapabilities=[]string{"host.snapshot","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.live_sample","camera.record.arm","camera.record.read","camera.record.stop","camera.settings.get","camera.settings.set","sdk.camera.install"}
 var dataDir=getenv("MAIN_HOST_DATA_DIR","/var/lib/maincreate")
 var configPath=filepath.Join(dataDir,"host.json")
@@ -316,7 +316,7 @@ func main(){
 // filters by declared capabilities, so this process never claims firmware or
 // installer jobs that need their own reviewed adapters.
 type fabricStep struct{ Capability string }
-type fabricJob struct{ ID string; Parameters struct{Backend string;Mode string;Exposure string `json:"exposure_us"`;ISO string `json:"iso"`;Compensation string;CameraID string `json:"camera_id"`;PipelineMode string `json:"pipeline_mode"`;FrameCount string `json:"frame_count"`;RecordingID string `json:"recording_id"`;DurationSeconds string `json:"duration_seconds"`;SampleFPS string `json:"sample_fps"`;StartIndex string `json:"start_index"`;Stride string `json:"stride"`;Version string;Port string;ExpectedMAC string `json:"expected_mac"`;SourceJobID string `json:"source_job_id"`;BackupJobID string `json:"backup_job_id"`;SecurityJobID string `json:"security_job_id"`}; Steps []fabricStep }
+type fabricJob struct{ ID string; Parameters struct{Backend string;Mode string;Exposure string `json:"exposure_us"`;ISO string `json:"iso"`;Compensation string;CameraID string `json:"camera_id"`;PipelineMode string `json:"pipeline_mode"`;FrameCount string `json:"frame_count"`;RecordingID string `json:"recording_id"`;DurationSeconds string `json:"duration_seconds"`;SampleFPS string `json:"sample_fps"`;CaptureFPS string `json:"capture_fps"`;StartIndex string `json:"start_index"`;Stride string `json:"stride"`;Version string;Port string;ExpectedMAC string `json:"expected_mac"`;SourceJobID string `json:"source_job_id"`;BackupJobID string `json:"backup_job_id"`;SecurityJobID string `json:"security_job_id"`}; Steps []fabricStep }
 
 func hostSnapshot(c config)([]byte,error){
  if runtime.GOOS!="linux"{return nil,errors.New("host snapshot requires Linux")}
@@ -383,7 +383,7 @@ func executeFabricJob(c config,job fabricJob)error{
    case "camera.snapshot":
     message,err=captureCamera(c,job.ID,job.Parameters.CameraID,1,job.Parameters.PipelineMode)
    case "camera.record.arm":
-    message,err=armCameraRecording(c,job.ID,job.Parameters.CameraID,job.Parameters.DurationSeconds,job.Parameters.SampleFPS)
+    message,err=armCameraRecording(c,job.ID,job.Parameters.CameraID,job.Parameters.DurationSeconds,job.Parameters.SampleFPS,job.Parameters.CaptureFPS)
    case "camera.record.read":
     message,err=readCameraRecording(c,job.ID,job.Parameters.RecordingID,job.Parameters.StartIndex,job.Parameters.Stride,job.Parameters.FrameCount)
    case "camera.record.stop":
