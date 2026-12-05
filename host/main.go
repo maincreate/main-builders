@@ -23,7 +23,7 @@ import (
  "time"
 )
 
-const version="0.8.26"
+const version="0.8.27"
 var nativeFabricCapabilities=[]string{"host.snapshot","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.settings.get","camera.settings.set","sdk.camera.install"}
 var dataDir=getenv("MAIN_HOST_DATA_DIR","/var/lib/maincreate")
 var configPath=filepath.Join(dataDir,"host.json")
@@ -316,7 +316,7 @@ func main(){
 // filters by declared capabilities, so this process never claims firmware or
 // installer jobs that need their own reviewed adapters.
 type fabricStep struct{ Capability string }
-type fabricJob struct{ ID string; Parameters struct{Backend string;Mode string;Exposure string `json:"exposure_us"`;ISO string `json:"iso"`;Compensation string;CameraID string `json:"camera_id"`;FrameCount string `json:"frame_count"`;Version string;Port string;ExpectedMAC string `json:"expected_mac"`;SourceJobID string `json:"source_job_id"`;BackupJobID string `json:"backup_job_id"`;SecurityJobID string `json:"security_job_id"`}; Steps []fabricStep }
+type fabricJob struct{ ID string; Parameters struct{Backend string;Mode string;Exposure string `json:"exposure_us"`;ISO string `json:"iso"`;Compensation string;CameraID string `json:"camera_id"`;PipelineMode string `json:"pipeline_mode"`;FrameCount string `json:"frame_count"`;Version string;Port string;ExpectedMAC string `json:"expected_mac"`;SourceJobID string `json:"source_job_id"`;BackupJobID string `json:"backup_job_id"`;SecurityJobID string `json:"security_job_id"`}; Steps []fabricStep }
 
 func hostSnapshot(c config)([]byte,error){
  if runtime.GOOS!="linux"{return nil,errors.New("host snapshot requires Linux")}
@@ -381,11 +381,11 @@ func executeFabricJob(c config,job fabricJob)error{
    case "camera.discover":
     message,err=reportCameras(c,job.ID)
    case "camera.snapshot":
-    message,err=captureCamera(c,job.ID,job.Parameters.CameraID,1)
+    message,err=captureCamera(c,job.ID,job.Parameters.CameraID,1,job.Parameters.PipelineMode)
    case "camera.observe":
     var count int
     count,err=strconv.Atoi(job.Parameters.FrameCount)
-    if err==nil{message,err=captureCamera(c,job.ID,job.Parameters.CameraID,count)}
+    if err==nil{message,err=captureCamera(c,job.ID,job.Parameters.CameraID,count,job.Parameters.PipelineMode)}
    case "host.snapshot":
     var data []byte
     data,err=hostSnapshot(c)
