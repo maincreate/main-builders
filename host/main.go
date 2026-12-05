@@ -23,8 +23,8 @@ import (
  "time"
 )
 
-const version="0.8.31"
-var nativeFabricCapabilities=[]string{"host.snapshot","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.settings.get","camera.settings.set","sdk.camera.install"}
+const version="0.8.32"
+var nativeFabricCapabilities=[]string{"host.snapshot","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.live_sample","camera.settings.get","camera.settings.set","sdk.camera.install"}
 var dataDir=getenv("MAIN_HOST_DATA_DIR","/var/lib/maincreate")
 var configPath=filepath.Join(dataDir,"host.json")
 var httpClient=&http.Client{Timeout:35*time.Second}
@@ -382,6 +382,10 @@ func executeFabricJob(c config,job fabricJob)error{
     message,err=reportCameras(c,job.ID)
    case "camera.snapshot":
     message,err=captureCamera(c,job.ID,job.Parameters.CameraID,1,job.Parameters.PipelineMode)
+   case "camera.live_sample":
+    var count int
+    count,err=strconv.Atoi(job.Parameters.FrameCount)
+    if err==nil{message,err=sampleLiveCamera(c,job.ID,job.Parameters.CameraID,count)}
    case "camera.observe":
     var count int
     count,err=strconv.Atoi(job.Parameters.FrameCount)
