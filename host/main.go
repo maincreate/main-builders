@@ -23,7 +23,7 @@ import (
  "time"
 )
 
-const version="0.8.37"
+const version="0.8.38"
 var toolkitInstallChanged=make(chan struct{},1)
 var nativeFabricCapabilities=[]string{"host.snapshot","host.power.get","host.power.set","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.live_sample","camera.record.arm","camera.record.read","camera.record.stop","camera.settings.get","camera.settings.set","sdk.camera.install"}
 var dataDir=getenv("MAIN_HOST_DATA_DIR","/var/lib/maincreate")
@@ -125,6 +125,7 @@ func run()error{
  toolkitHealthRunning:=false
  toolkitDirty:=make(chan struct{},1)
  var toolkitProofs []toolkitHealthProof
+ var pendingToolkitRefresh *action
  for {select{
  case <-sig:return nil
  case <-tick.C:
@@ -141,7 +142,11 @@ func run()error{
    if time.Since(lastInventory)>2*time.Minute{
     e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"webClient":dashboardReport(),"fabricCapabilities":nativeFabricCapabilities,"toolkitBuildReadiness":toolkitProofs,"packages":packages()},nil);lastInventory=time.Now()
    }else{e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"webClient":dashboardReport(),"fabricCapabilities":nativeFabricCapabilities,"toolkitBuildReadiness":toolkitProofs},nil)}
-   if e!=nil{log.Printf("heartbeat: %v",e)}else{dashHeartbeat()};lastHeartbeat=time.Now()
+   if e!=nil{log.Printf("heartbeat: %v",e)}else{dashHeartbeat();if pendingToolkitRefresh!=nil&&!toolkitHealthRunning&&!lastToolkitHealth.IsZero(){
+    ok:=true;for _,p:=range toolkitProofs{if p.State!="ready"{ok=false}}
+    message:="Toolkit health refreshed and reported";if !ok{message="Toolkit validation failed; unhealthy labels must be withdrawn"}
+    if err:=report(c,pendingToolkitRefresh.ID,ok,message);err==nil{pendingToolkitRefresh=nil}else{log.Printf("toolkit refresh report: %v",err)}
+   }};lastHeartbeat=time.Now()
   }
   // Read-only discovery occurs on startup and every minute. An unreadable
   // sysfs is NOT an empty inventory: preserve the previous observations.
@@ -164,10 +169,17 @@ func run()error{
     select{case <-toolkitInstallChanged:select{case toolkitDirty<-struct{}{}:default:};default:}
    }(c)
   }
+  if pendingToolkitRefresh!=nil||toolkitHealthRunning{continue}
   var out struct{Action *action `json:"action"`}
   if e=post(c.Controller,"/api/agent/actions/claim",c.Token,map[string]string{"id":c.ID},&out);e!=nil{log.Printf("action polling: %v",e);continue}
   if out.Action==nil{continue}
   a:=out.Action
+  if a.Type=="toolkit.refresh"{
+   expires,err:=time.Parse(time.RFC3339,a.ExpiresAt)
+   if err!=nil||time.Now().After(expires){_ = report(c,a.ID,false,"Toolkit refresh expired");continue}
+   pendingToolkitRefresh=a;lastToolkitHealth=time.Time{};lastHeartbeat=time.Time{}
+   continue
+  }
   if a.Type=="storage.nfs.mount"{
    storageBusy<-struct{}{}
    go func(task action,host config){
