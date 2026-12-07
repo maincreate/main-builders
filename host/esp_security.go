@@ -26,7 +26,8 @@ type esp32SecurityReport struct {
 func esp32SecurityPreflight(c config,jobID,port,expectedMAC string)(string,error){
  if runtime.GOOS!="linux"{return "",errors.New("ESP32 security inspection requires Linux")}
  if !smokeJobPattern.MatchString(jobID){return "",errors.New("invalid security inspection job ID")}
- identity,err:=verifiedESP32Identity(port,expectedMAC);if err!=nil{return "",err}
+ identity,err:=probeVerifiedESP32Identity(port,expectedMAC);if err!=nil{return "",err}
+ if _,_,err:=flashTargetForIdentity(identity);err!=nil{return "",err}
  home:=espRuntimeHome()
  eim:=eimBinaryPath(runtime.GOARCH)
  ctx,cancel:=context.WithTimeout(context.Background(),60*time.Second);defer cancel()
@@ -42,5 +43,5 @@ func esp32SecurityPreflight(c config,jobID,port,expectedMAC string)(string,error
  }
  raw,err:=json.MarshalIndent(report,"","  ");if err!=nil{return "",err}
  if err:=uploadFabricAsset(c,jobID,"esp32-security-info.json","application/json",raw);err!=nil{return "",err}
- return "Read-only ESP32-S3 security evidence uploaded; firmware writes remain disabled",nil
+ return "Read-only ESP32 security evidence uploaded; firmware writes remain disabled",nil
 }

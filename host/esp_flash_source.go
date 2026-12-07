@@ -16,6 +16,7 @@ var flashArtifactNames=[]string{
  "esp32s3-bootloader.bin","esp32s3-partitions.bin","esp32s3-firmware.bin",
 }
 const flashManifestName="esp32s3-firmware-manifest.json"
+func flashNames(target string)[]string{return []string{target+"-bootloader.bin",target+"-partitions.bin",target+"-firmware.bin"}}
 const flashSourceMaxBytes=8*1024*1024
 var sha256HexPattern=regexp.MustCompile(`^[a-f0-9]{64}$`)
 
@@ -48,8 +49,8 @@ func fetchFlashSourceAsset(c config,flashJobID,sourceJobID,name string)([]byte,e
  if !smokeJobPattern.MatchString(flashJobID)||!smokeJobPattern.MatchString(sourceJobID){
   return nil,errors.New("invalid reviewed flash/source job IDs")
  }
- allowed:=name==flashManifestName
- for _,candidate:=range flashArtifactNames{if name==candidate{allowed=true}}
+ allowed:=false
+ for _,target:=range []string{"esp32s3","esp32p4"}{if name==target+"-firmware-manifest.json"{allowed=true};for _,candidate:=range flashNames(target){if name==candidate{allowed=true}}}
  if !allowed{return nil,errors.New("requested firmware filename not allowlisted")}
  var payload []byte
  size:=-1
@@ -84,19 +85,20 @@ func fetchFlashSourceAsset(c config,flashJobID,sourceJobID,name string)([]byte,e
   }
  }
 }
-func verifyFlashSourceBundle(sourceJobID string,manifestBytes []byte,images map[string][]byte)error{
+func verifyFlashSourceBundle(sourceJobID string,manifestBytes []byte,images map[string][]byte, targets ...string)error{
+ target:="esp32s3";if len(targets)>0{target=targets[0]}
+ names:=flashNames(target)
  var m flashSourceManifest
  if err:=json.Unmarshal(manifestBytes,&m);err!=nil{return err}
- if m.Schema!=1||m.JobID!=sourceJobID||!((m.Framework=="esp-idf"&&m.FrameworkVersion=="5.5.6")||
-      (m.Framework=="arduino-esp32"&&m.FrameworkVersion=="3.2.0"))||
-    m.Target!="esp32s3"||
-    !sha256HexPattern.MatchString(m.SourceSHA256)||len(m.Files)!=len(flashArtifactNames){
+ supported:=(target=="esp32s3"&&((m.Framework=="esp-idf"&&m.FrameworkVersion=="5.5.6")||(m.Framework=="arduino-esp32"&&m.FrameworkVersion=="3.2.0")))||(target=="esp32p4"&&m.Framework=="esp-idf"&&m.FrameworkVersion=="6.1.1")
+ if m.Schema!=1||m.JobID!=sourceJobID||!supported||m.Target!=target||
+    !sha256HexPattern.MatchString(m.SourceSHA256)||len(m.Files)!=len(names){
   return errors.New("firmware build manifest not an approved ESP32-S3 release")
  }
  seen:=map[string]bool{}
  for _,record:=range m.Files{
   allowed:=false
-  for _,name:=range flashArtifactNames{if name==record.Name{allowed=true}}
+  for _,name:=range names{if name==record.Name{allowed=true}}
   if !allowed||seen[record.Name]||!sha256HexPattern.MatchString(record.SHA256){
    return errors.New("firmware manifest contains unknown or duplicate images")
   }
@@ -110,15 +112,16 @@ func verifyFlashSourceBundle(sourceJobID string,manifestBytes []byte,images map[
  }
  return nil
 }
-func fetchVerifiedFlashBundle(c config,flashJobID,sourceJobID string)(map[string][]byte,error){
- manifest,err:=fetchFlashSourceAsset(c,flashJobID,sourceJobID,flashManifestName)
+func fetchVerifiedFlashBundle(c config,flashJobID,sourceJobID string,targets ...string)(map[string][]byte,error){
+ target:="esp32s3";if len(targets)>0{target=targets[0]};names:=flashNames(target)
+ manifest,err:=fetchFlashSourceAsset(c,flashJobID,sourceJobID,target+"-firmware-manifest.json")
  if err!=nil{return nil,err}
- images:=make(map[string][]byte,len(flashArtifactNames))
- for _,name:=range flashArtifactNames{
+ images:=make(map[string][]byte,len(names))
+ for _,name:=range names{
   data,e:=fetchFlashSourceAsset(c,flashJobID,sourceJobID,name)
   if e!=nil{return nil,e}
   images[name]=data
  }
- if err:=verifyFlashSourceBundle(sourceJobID,manifest,images);err!=nil{return nil,err}
+ if err:=verifyFlashSourceBundle(sourceJobID,manifest,images,target);err!=nil{return nil,err}
  return images,nil
 }

@@ -5,6 +5,7 @@ package main
 // backup and source evidence. Host repeats hardware checks before every write.
 import (
  "context"
+ "encoding/binary"
  "errors"
  "fmt"
  "os"
@@ -30,7 +31,7 @@ func flashSecurityAllowsPlaintext(raw string) error{
 }
 func verifyFlashImageLayout(images map[string][]byte)error{
  if len(images)!=3{return errors.New("incomplete ESP32-S3 firmware image set")}
- for _,name:=range flashArtifactNames{
+ for _,name:=range flashNames(target){
   image,exists:=images[name]
   if !exists||len(image)<1024||len(image)>flashSourceMaxBytes{
    return fmt.Errorf("missing or invalid firmware image: %s",name)
@@ -44,6 +45,17 @@ func verifyFlashImageLayout(images map[string][]byte)error{
   return errors.New("firmware images overlap ESP32-S3 flash layout")
  }
  return nil
+}
+func flashTargetForIdentity(identity esp32Probe)(string,string,error){
+ switch {case identity.Chip=="ESP32-S3"&&identity.FlashSize=="16MB":return "esp32s3","5.5.6",nil;case identity.Chip=="ESP32-P4"&&identity.FlashSize=="32MB":return "esp32p4","6.1.1",nil;default:return "","",errors.New("unsupported detected chip or flash capacity")}
+}
+func verifyP4ImageLayout(images map[string][]byte)error{
+ if len(images)!=3{return errors.New("incomplete P4 images")}
+ for _,name:=range flashNames("esp32p4"){b:=images[name];if len(b)<1024||len(b)>flashSourceMaxBytes{return errors.New("invalid P4 image length")};if strings.HasSuffix(name,"partitions.bin"){if binary.LittleEndian.Uint16(b)!=0x50aa||len(b)>0x1000{return errors.New("invalid P4 partition table")}}else if b[0]!=0xe9||binary.LittleEndian.Uint16(b[12:14])!=18{return errors.New("P4 image chip mismatch")}}
+ if len(images["esp32p4-bootloader.bin"])>0x6000{return errors.New("P4 bootloader overlaps partition table")}
+ table:=images["esp32p4-partitions.bin"];app:=images["esp32p4-firmware.bin"];found:=false;end:=uint64(0x9000)
+ for offset:=0;offset+32<=len(table);offset+=32{entry:=table[offset:offset+32];magic:=binary.LittleEndian.Uint16(entry);if magic==0xffff||magic==0xebeb{break};if magic!=0x50aa{return errors.New("invalid P4 partition entry")};start:=uint64(binary.LittleEndian.Uint32(entry[4:8]));size:=uint64(binary.LittleEndian.Uint32(entry[8:12]));if size==0||start<end||start+size>32*1024*1024{return errors.New("overlapping or out-of-range P4 partition")};end=start+size;if entry[2]==0&&entry[3]==0&&start==0x10000&&uint64(len(app))<=size{found=true}}
+ if !found{return errors.New("P4 factory partition does not contain application")};return nil
 }
 func runFlashCommand(ctx context.Context,home,eim,port,command string)(string,error){
  return runBoundedCommand(ctx,home,home,eim,"--do-not-track","true","run",
@@ -61,29 +73,26 @@ func flashESP32Managed(c config,jobID,port,expectedMAC,sourceJobID,backupJobID,s
  if sourceJobID==jobID||securityJobID==jobID||securityJobID==sourceJobID{
   return "",errors.New("flash evidence jobs must be distinct")
  }
- // The controller must revalidate a completed, full-size, SHA-256 checked
- // backup and a completed security report for this exact MAC and flash job.
- if err:=verifyControllerFlashEvidence(c,jobID,backupJobID,securityJobID,port,expectedMAC);err!=nil{return "",err}
- identity,err:=verifiedESP32Identity(port,expectedMAC)
+ identity,err:=probeVerifiedESP32Identity(port,expectedMAC)
  if err!=nil{return "",err}
- if identity.Chip!="ESP32-S3"||identity.FlashSize!="16MB"{
-  return "",errors.New("active chip or flash size not approved")
- }
+ target,sdk,err:=flashTargetForIdentity(identity);if err!=nil{return "",err}
+ if err:=verifyControllerFlashEvidence(c,jobID,backupJobID,securityJobID,port,expectedMAC,identity);err!=nil{return "",err}
  eim:=eimBinaryPath(runtime.GOARCH)
  home:=espRuntimeHome()
  if err:=checkEIMVersion(eim);err!=nil{return "",err}
- if err:=checkESPIdfVersion(eim,flashVersion);err!=nil{return "",err}
+ if err:=checkESPIdfVersion(eim,sdk);err!=nil{return "",err}
+ run:=func(ctx context.Context,command string)(string,error){return runBoundedCommand(ctx,home,home,eim,"--do-not-track","true","run","python -m esptool --chip "+target+" --port "+port+" --baud "+flashBaud+" "+command,"v"+sdk)}
  securityCtx,securityCancel:=context.WithTimeout(context.Background(),60*time.Second)
- sec,err:=runFlashCommand(securityCtx,home,eim,port,"get_security_info")
+ sec,err:=run(securityCtx,"get_security_info")
  securityCancel()
  if err!=nil{return "",fmt.Errorf("failed live security inspection: %w",err)}
  if err:=flashSecurityAllowsPlaintext(sec);err!=nil{return "",err}
- images,err:=fetchVerifiedFlashBundle(c,jobID,sourceJobID)
+ images,err:=fetchVerifiedFlashBundle(c,jobID,sourceJobID,target)
  if err!=nil{return "",err}
- if err:=verifyFlashImageLayout(images);err!=nil{return "",err}
+ if target=="esp32p4"{err=verifyP4ImageLayout(images)}else{err=verifyFlashImageLayout(images)};if err!=nil{return "",err}
  // Reprobe after artifact retrieval, which can take time. Never use a port
  // descriptor alone to authorize a write to a possibly reconnected device.
- if _,err:=verifiedESP32Identity(port,expectedMAC);err!=nil{return "",fmt.Errorf("device changed before flashing: %w",err)}
+ if after,err:=probeVerifiedESP32Identity(port,expectedMAC);err!=nil||after.Chip!=identity.Chip||after.FlashSize!=identity.FlashSize{return "",fmt.Errorf("device changed before flashing: %v",err)}
  dir:=filepath.Join(dataDir,"flash-staging","pending-"+jobID)
  if err:=os.MkdirAll(dir,0700);err!=nil{return "",err}
  defer os.RemoveAll(dir)
@@ -95,26 +104,22 @@ func flashESP32Managed(c config,jobID,port,expectedMAC,sourceJobID,backupJobID,s
  }
  // The write is the only intentionally destructive operation. Never enable
  // skip-erase or arbitrary arguments. The preset writes only 3 vetted areas.
- pairs:=[]struct{offset,name string}{
-  {"0x0","esp32s3-bootloader.bin"},
-  {"0x8000","esp32s3-partitions.bin"},
-  {"0x10000","esp32s3-firmware.bin"},
- }
+ bootOffset:="0x0";if target=="esp32p4"{bootOffset="0x2000"}
+ pairs:=[]struct{offset,name string}{{bootOffset,target+"-bootloader.bin"},{"0x8000",target+"-partitions.bin"},{"0x10000",target+"-firmware.bin"}}
  var args []string
  for _,pair:=range pairs{args=append(args,pair.offset,paths[pair.name])}
  ctx,cancel:=context.WithTimeout(context.Background(),8*time.Minute)
  defer cancel()
  command:="write_flash "+strings.Join(args," ")
- if _,err:=runFlashCommand(ctx,home,eim,port,command);err!=nil{
+ if _,err:=run(ctx,command);err!=nil{
   return "",fmt.Errorf("ESP32-S3 flash failed: %w",err)
  }
  // Readback comparison is mandatory, and failure is never reported as success.
  for _,pair:=range pairs{
   verifyCtx,verifyCancel:=context.WithTimeout(context.Background(),90*time.Second)
-  _,verifyErr:=runFlashCommand(verifyCtx,home,eim,port,
-   "verify_flash "+pair.offset+" "+paths[pair.name])
+  _,verifyErr:=run(verifyCtx,"verify_flash "+pair.offset+" "+paths[pair.name])
   verifyCancel()
   if verifyErr!=nil{return "",fmt.Errorf("ESP32-S3 post-write readback verification failed for %s: %w",pair.name,verifyErr)}
  }
- return fmt.Sprintf("ESP32-S3 %s: three source-verified images written and readback-verified",expectedMAC),nil
+ return fmt.Sprintf("%s %s: three source-verified images written and readback-verified",identity.Chip,expectedMAC),nil
 }
