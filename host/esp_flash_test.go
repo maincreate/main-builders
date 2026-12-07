@@ -60,3 +60,16 @@ func TestControllerEvidenceWithoutBackup(t *testing.T){
  defer server.Close()
  if err:=verifyControllerFlashEvidence(config{Controller:server.URL,ID:"runner",Token:"secret"},strings.Repeat("1",32),"",strings.Repeat("3",32),"/dev/ttyACM0","44:bd:8d:78:15:e8");err!=nil{t.Fatal(err)}
 }
+
+func TestFlashWriteArgsTargets(t *testing.T){
+ for _,target:=range []string{"esp32s3","esp32p4"}{
+  paths:=map[string]string{}
+  for _,name:=range flashNames(target){paths[name]="/tmp/"+name}
+  args,err:=flashWriteArgs(target,paths);if err!=nil{t.Fatal(err)}
+  boot:="0x0";if target=="esp32p4"{boot="0x2000"}
+  want:=[]string{"write-flash",boot,"/tmp/"+target+"-bootloader.bin","0x8000","/tmp/"+target+"-partitions.bin","0x10000","/tmp/"+target+"-firmware.bin"}
+  if strings.Join(args," ")!=strings.Join(want," "){t.Fatalf("unexpected arguments: %v",args)}
+  delete(paths,target+"-firmware.bin")
+  if _,err:=flashWriteArgs(target,paths);err==nil{t.Fatal("accepted missing staged file")}
+ }
+}

@@ -63,6 +63,18 @@ func runFlashCommand(ctx context.Context,home,eim,port,command string)(string,er
   "v"+flashVersion)
 }
 
+func flashWriteArgs(target string,paths map[string]string)([]string,error){
+ boot:="0x0"
+ switch target{case "esp32s3":case "esp32p4":boot="0x2000";default:return nil,errors.New("unsupported flash target")}
+ args:=[]string{"write-flash"}
+ for i,name:=range flashNames(target){
+  path:=paths[name]
+  if path==""||!filepath.IsAbs(path)||filepath.Base(path)!=name||strings.ContainsAny(path," \t\r\n"){return nil,fmt.Errorf("invalid staged image path for %s",name)}
+  args=append(args,[]string{boot,"0x8000","0x10000"}[i],path)
+ }
+ return args,nil
+}
+
 func flashESP32Managed(c config,jobID,port,expectedMAC,sourceJobID,backupJobID,securityJobID string)(string,error){
  if runtime.GOOS!="linux"{return "",errors.New("ESP32-S3 flash requires Linux")}
  for _,id:=range []string{jobID,sourceJobID,securityJobID}{
@@ -97,7 +109,7 @@ func flashESP32Managed(c config,jobID,port,expectedMAC,sourceJobID,backupJobID,s
  if err:=os.MkdirAll(dir,0700);err!=nil{return "",err}
  defer os.RemoveAll(dir)
  paths:=make(map[string]string,len(images))
- for _,name:=range flashArtifactNames{
+ for _,name:=range flashNames(target){
   p:=filepath.Join(dir,name)
   if err:=os.WriteFile(p,images[name],0600);err!=nil{return "",err}
   paths[name]=p
@@ -106,20 +118,19 @@ func flashESP32Managed(c config,jobID,port,expectedMAC,sourceJobID,backupJobID,s
  // skip-erase or arbitrary arguments. The preset writes only 3 vetted areas.
  bootOffset:="0x0";if target=="esp32p4"{bootOffset="0x2000"}
  pairs:=[]struct{offset,name string}{{bootOffset,target+"-bootloader.bin"},{"0x8000",target+"-partitions.bin"},{"0x10000",target+"-firmware.bin"}}
- var args []string
- for _,pair:=range pairs{args=append(args,pair.offset,paths[pair.name])}
+ args,err:=flashWriteArgs(target,paths);if err!=nil{return "",err}
  ctx,cancel:=context.WithTimeout(context.Background(),8*time.Minute)
  defer cancel()
- command:="write_flash "+strings.Join(args," ")
+ command:=strings.Join(args," ")
  if _,err:=run(ctx,command);err!=nil{
-  return "",fmt.Errorf("ESP32-S3 flash failed: %w",err)
+  return "",fmt.Errorf("%s flash failed: %w",identity.Chip,err)
  }
  // Readback comparison is mandatory, and failure is never reported as success.
  for _,pair:=range pairs{
   verifyCtx,verifyCancel:=context.WithTimeout(context.Background(),90*time.Second)
-  _,verifyErr:=run(verifyCtx,"verify_flash "+pair.offset+" "+paths[pair.name])
+  _,verifyErr:=run(verifyCtx,"verify-flash "+pair.offset+" "+paths[pair.name])
   verifyCancel()
-  if verifyErr!=nil{return "",fmt.Errorf("ESP32-S3 post-write readback verification failed for %s: %w",pair.name,verifyErr)}
+  if verifyErr!=nil{return "",fmt.Errorf("%s post-write readback verification failed for %s: %w",identity.Chip,pair.name,verifyErr)}
  }
  return fmt.Sprintf("%s %s: three source-verified images written and readback-verified",identity.Chip,expectedMAC),nil
 }
