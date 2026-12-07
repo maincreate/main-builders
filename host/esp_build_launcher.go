@@ -31,7 +31,7 @@ source /opt/maincreate/toolkits/esp-idf/%s/v%s/esp-idf/export.sh >&2
 version="$(idf.py --version)"
 test "$version" = "ESP-IDF v%s"
 if [ "${1:-}" = "--health-check" ]; then
-  command -v cc cmake ninja xtensa-esp32s3-elf-gcc >/dev/null
+  for tool in cc cmake ninja xtensa-esp32s3-elf-gcc; do command -v "$tool" >/dev/null; done
   xtensa-esp32s3-elf-gcc --version >/dev/null
   printf 'ESP-IDF v%s ready\\n'
   exit 0
@@ -56,6 +56,8 @@ func runnerCommand(ctx context.Context,dir string,args ...string) (string,error)
 func provisionESPBuildLauncher(release string) error {
  launcher:=espRunnerLauncher(release)
  if launcher==""{return fmt.Errorf("unsupported ESP-IDF release")}
+ marker:=launcher+".validated"
+ if err:=os.Remove(marker);err!=nil&&!os.IsNotExist(err){return err}
  sdk:=filepath.Join(espVersionPath(release),"v"+release,"esp-idf")
  if _,err:=os.Stat(filepath.Join(sdk,"install.sh"));err!=nil{return err}
  // Repair the dedicated runner home itself, not the private service directory.
@@ -79,5 +81,5 @@ cd "$d"
 test -s build/hello_world.bin
 `,"maincreate-reference",sdk,launcher)
  if err!=nil{return fmt.Errorf("runner reference build failed: %w: %s",err,out)}
- return nil
+ return os.WriteFile(marker,[]byte(version+"\n"),0644)
 }
