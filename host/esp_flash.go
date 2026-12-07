@@ -31,7 +31,7 @@ func flashSecurityAllowsPlaintext(raw string) error{
 }
 func verifyFlashImageLayout(images map[string][]byte)error{
  if len(images)!=3{return errors.New("incomplete ESP32-S3 firmware image set")}
- for _,name:=range flashNames(target){
+ for _,name:=range flashArtifactNames{
   image,exists:=images[name]
   if !exists||len(image)<1024||len(image)>flashSourceMaxBytes{
    return fmt.Errorf("missing or invalid firmware image: %s",name)
