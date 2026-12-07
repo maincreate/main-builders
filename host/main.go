@@ -119,14 +119,25 @@ func run()error{
  storageBusy:=make(chan struct{},1)
  fabricBusy:=make(chan struct{},1)
  lastHeartbeat:=time.Time{};lastInventory:=time.Time{};lastDevices:=time.Time{}
+ lastToolkitHealth:=time.Time{}
+ toolkitHealthResults:=make(chan []toolkitHealthProof,1)
+ toolkitHealthRunning:=false
+ var toolkitProofs []toolkitHealthProof
  for {select{
  case <-sig:return nil
  case <-tick.C:
   c,e:=load();if e!=nil{continue}
+  select {case toolkitProofs=<-toolkitHealthResults:
+   toolkitHealthRunning=false;lastToolkitHealth=time.Now();lastHeartbeat=time.Time{}
+  default:}
+  if !toolkitHealthRunning&&len(fabricBusy)==0&&toolkitHealthCheckDue(lastToolkitHealth,time.Now()){
+   toolkitHealthRunning=true
+   go func(){toolkitHealthResults<-checkToolkitHealth()}()
+  }
   if time.Since(lastHeartbeat)>30*time.Second{
    if time.Since(lastInventory)>2*time.Minute{
-    e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"webClient":dashboardReport(),"fabricCapabilities":nativeFabricCapabilities,"packages":packages()},nil);lastInventory=time.Now()
-   }else{e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"webClient":dashboardReport(),"fabricCapabilities":nativeFabricCapabilities},nil)}
+    e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"webClient":dashboardReport(),"fabricCapabilities":nativeFabricCapabilities,"toolkitBuildReadiness":toolkitProofs,"packages":packages()},nil);lastInventory=time.Now()
+   }else{e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"webClient":dashboardReport(),"fabricCapabilities":nativeFabricCapabilities,"toolkitBuildReadiness":toolkitProofs},nil)}
    if e!=nil{log.Printf("heartbeat: %v",e)}else{dashHeartbeat()};lastHeartbeat=time.Now()
   }
   // Read-only discovery occurs on startup and every minute. An unreadable
