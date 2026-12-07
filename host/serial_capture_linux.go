@@ -110,7 +110,7 @@ func serialCaptureBusy(port string)bool{
 func startSerialCapture(jobID,port,baudValue,durationValue string)(string,error){
  if !smokeJobPattern.MatchString(jobID){return "",errors.New("invalid capture identity")}
  baud,err:=serialBaud(baudValue);if err!=nil{return "",err}
- seconds,err:=strconv.Atoi(durationValue);if err!=nil||seconds<10||seconds>600{return "",errors.New("capture duration must be 10–600 seconds")}
+ seconds,err:=strconv.Atoi(durationValue);if err!=nil||seconds<10||seconds>1800{return "",errors.New("capture duration must be 10–1800 seconds")}
  serialCaptureState.Lock();defer serialCaptureState.Unlock()
  if old:=serialCaptureState.session;old!=nil{select{case <-old.done:default:return "",errors.New("serial capture already active; stop it before starting another")}}
  identity,err:=serialUSBIdentity(port);if err!=nil{return "",err}
