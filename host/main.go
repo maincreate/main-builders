@@ -23,7 +23,7 @@ import (
  "time"
 )
 
-const version="0.8.39"
+const version="0.8.40"
 var toolkitInstallChanged=make(chan struct{},1)
 var nativeFabricCapabilities=[]string{"host.snapshot","host.power.get","host.power.set","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.live_sample","camera.record.arm","camera.record.read","camera.record.stop","camera.settings.get","camera.settings.set","sdk.camera.install"}
 var dataDir=getenv("MAIN_HOST_DATA_DIR","/var/lib/maincreate")
@@ -136,7 +136,7 @@ func run()error{
   default:}
   if !toolkitHealthRunning&&len(fabricBusy)==0&&toolkitHealthCheckDue(lastToolkitHealth,time.Now()){
    toolkitHealthRunning=true
-   go func(){toolkitHealthResults<-checkToolkitHealth()}()
+   go func(host config){proofs:=checkToolkitHealth();if err:=reconcileToolkitHealth(host,proofs);err!=nil{log.Printf("Toolkit label reconciliation: %v",err)};toolkitHealthResults<-proofs}(c)
   }
   if time.Since(lastHeartbeat)>30*time.Second{
    if time.Since(lastInventory)>2*time.Minute{
@@ -434,8 +434,13 @@ func executeFabricJob(c config,job fabricJob)error{
     message="Host snapshot recorded and SHA-256 verified"
    case "sdk.arduino_cli.install":
     message,err=installArduinoCLI()
+    if reconcileErr:=reconcileToolkitHealth(c,checkToolkitHealth());reconcileErr!=nil&&err==nil{err=reconcileErr}
+    select{case toolkitInstallChanged<-struct{}{}:default:}
    case "sdk.esp_idf.install":
     message,err=installESPIdf(job.Parameters.Version)
+    proofs:=checkToolkitHealth()
+    if reconcileErr:=reconcileToolkitHealth(c,proofs);reconcileErr!=nil&&err==nil{err=reconcileErr}
+    if err==nil{for _,proof:=range proofs{if proof.Version==job.Parameters.Version&&proof.State!="ready"{err=fmt.Errorf("toolkit validation failed: %s",proof.Reason)}}}
     select{case toolkitInstallChanged<-struct{}{}:default:}
    case "firmware.esp_idf.smoke_build":
     message,err=buildESPIdfSmoke(c,job.ID,job.Parameters.Version)

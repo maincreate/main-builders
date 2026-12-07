@@ -31,9 +31,9 @@ source /opt/maincreate/toolkits/esp-idf/%s/v%s/esp-idf/export.sh >&2
 version="$(idf.py --version)"
 test "$version" = "ESP-IDF v%s"
 if [ "${1:-}" = "--health-check" ]; then
-  for tool in cc cmake ninja xtensa-esp32s3-elf-gcc; do command -v "$tool" >/dev/null; done
-  xtensa-esp32s3-elf-gcc --version >/dev/null
-  printf 'ESP-IDF v%s ready\\n'
+  for tool in cc cmake ninja riscv32-esp-elf-gcc; do command -v "$tool" >/dev/null; done
+  if command -v xtensa-esp-elf-gcc >/dev/null; then xtensa-esp-elf-gcc --version >/dev/null; else xtensa-esp32s3-elf-gcc --version >/dev/null; fi
+  printf 'ESP-IDF v%s ready\n'
   exit 0
 fi
 exec idf.py "$@"
@@ -69,9 +69,17 @@ func provisionESPBuildLauncher(release string) error {
  script,err:=espLauncherScript(release);if err!=nil{return err}
  if err=stageArduinoBinary(launcher,[]byte(script));err!=nil{return err}
  out,err=runnerCommand(ctx,"/var/lib/maincreate-runner",launcher,"--health-check")
- if err!=nil||!strings.HasSuffix(out,"ESP-IDF v"+release+" ready"){return fmt.Errorf("runner toolkit health failed: %v: %s",err,out)}
+ if err!=nil||!toolkitReadyOutput(out,release){return fmt.Errorf("runner toolkit health failed: %v: %s",err,out)}
+ return validateESPReferenceBuild(release)
+}
+
+func validateESPReferenceBuild(release string) error {
+ launcher:=espRunnerLauncher(release)
+ sdk:=filepath.Join(espVersionPath(release),"v"+release,"esp-idf")
+ marker:=launcher+".validated"
+ ctx,cancel:=context.WithTimeout(context.Background(),30*time.Minute);defer cancel()
  // Reference build in a runner-owned temporary checkout. Do not build as root.
- out,err=runnerCommand(ctx,"/var/lib/maincreate-runner","/bin/bash","-c",`set -eu
+ out,err:=runnerCommand(ctx,"/var/lib/maincreate-runner","/bin/bash","-c",`set -eu
 d="$(mktemp -d)"
 trap 'rm -rf -- "$d"' EXIT
 cp -R "$1/examples/get-started/hello_world/." "$d/"
@@ -79,7 +87,12 @@ cd "$d"
 "$2" set-target esp32s3
 "$2" build
 test -s build/hello_world.bin
-`,"maincreate-reference",sdk,launcher)
+if [ "$3" = "6.1.1" ]; then
+  "$2" set-target esp32p4
+  "$2" build
+  test -s build/hello_world.bin
+fi
+`,"maincreate-reference",sdk,launcher,release)
  if err!=nil{return fmt.Errorf("runner reference build failed: %w: %s",err,out)}
  return os.WriteFile(marker,[]byte(version+"\n"),0644)
 }
