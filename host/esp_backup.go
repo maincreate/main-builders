@@ -70,72 +70,7 @@ func verifiedESP32Identity(port,expectedMAC string)(esp32Probe,error){
  if found.Chip!="ESP32-S3"||found.FlashSize!="16MB"{return esp32Probe{},errors.New("device identity or 16MB flash capacity mismatch")}
  return found,nil
 }
-var backupChipPattern=regexp.MustCompile(`^ESP32(?:-[A-Za-z0-9]+)?package main
-
-// Fixed, read-only full-chip backup of an already identified ESP32-family device.
-// Backups are split into bounded 4-MiB authenticated Fabric assets.
-import (
- "context"
- "crypto/sha256"
- "encoding/hex"
- "encoding/json"
- "errors"
- "fmt"
- "os"
- "path/filepath"
- "regexp"
- "runtime"
- "strings"
- "time"
-)
-
-const backupPartSize=4*1024*1024
-const espS3BackupSize=16*1024*1024
-const espBackupVersion="5.5.6"
-const backupSerialBaud="460800"
-var exactMACPattern=regexp.MustCompile(`^[a-f0-9]{2}(:[a-f0-9]{2}){5}$`)
-
-type firmwareBackupPart struct {
- Name string `json:"name"`
- Offset int64 `json:"offset"`
- Size int `json:"size"`
- SHA256 string `json:"sha256"`
-}
-type firmwareBackupManifest struct {
- Schema int `json:"schema"`
- JobID string `json:"job_id"`
- Port string `json:"port"`
- Chip string `json:"chip"`
- MAC string `json:"mac"`
- FlashSize string `json:"flash_size"`
- FullSHA256 string `json:"full_sha256"`
- Parts []firmwareBackupPart `json:"parts"`
- FlashAllowed bool `json:"flash_allowed"`
-}
-
-func probeVerifiedESP32Identity(port,expectedMAC string)(esp32Probe,error){
- if err:=validateESP32Port(port);err!=nil{return esp32Probe{},err}
- if !exactMACPattern.MatchString(expectedMAC){return esp32Probe{},errors.New("valid lower-case expected MAC required")}
- eim:=eimBinaryPath(runtime.GOARCH)
- if err:=checkEIMVersion(eim);err!=nil{return esp32Probe{},err}
- if err:=checkESPIdfVersion(eim,espBackupVersion);err!=nil{return esp32Probe{},err}
- home:=espRuntimeHome()
- ctx,cancel:=context.WithTimeout(context.Background(),75*time.Second);defer cancel()
- run:=func(command string)(string,error){
-  return runBoundedCommand(ctx,home,home,eim,"--do-not-track","true","run",
-   "python -m esptool --port "+port+" "+command,"v"+espBackupVersion)
- }
- chip,err:=run(espToolChipCommand);if err!=nil{return esp32Probe{},fmt.Errorf("chip identity unavailable: %w",err)}
- mac,err:=run(espToolMACCommand);if err!=nil{return esp32Probe{},fmt.Errorf("MAC identity unavailable: %w",err)}
- flash,err:=run(espToolFlashCommand);if err!=nil{return esp32Probe{},fmt.Errorf("flash identity unavailable: %w",err)}
- found,err:=parseESP32ProbeThree(port,chip,mac,flash)
- if err!=nil{return esp32Probe{},err}
- if found.MAC!=expectedMAC || !backupChipPattern.MatchString(found.Chip){
-  return esp32Probe{},fmt.Errorf("device identity mismatch; stopped")
- }
- return found,nil
-}
-)
+var backupChipPattern=regexp.MustCompile(`^ESP32(?:-[A-Za-z0-9]+)?$`)
 func backupFlashBytes(size string)(int,error){
  // Bound memory, runtime and storage independently of caller input.
  // 64 MiB leaves room for the manifest within the controller's 80 MiB budget.
