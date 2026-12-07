@@ -23,7 +23,8 @@ import (
  "time"
 )
 
-const version="0.8.36"
+const version="0.8.37"
+var toolkitInstallChanged=make(chan struct{},1)
 var nativeFabricCapabilities=[]string{"host.snapshot","host.power.get","host.power.set","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.live_sample","camera.record.arm","camera.record.read","camera.record.stop","camera.settings.get","camera.settings.set","sdk.camera.install"}
 var dataDir=getenv("MAIN_HOST_DATA_DIR","/var/lib/maincreate")
 var configPath=filepath.Join(dataDir,"host.json")
@@ -119,14 +120,27 @@ func run()error{
  storageBusy:=make(chan struct{},1)
  fabricBusy:=make(chan struct{},1)
  lastHeartbeat:=time.Time{};lastInventory:=time.Time{};lastDevices:=time.Time{}
+ lastToolkitHealth:=time.Time{}
+ toolkitHealthResults:=make(chan []toolkitHealthProof,1)
+ toolkitHealthRunning:=false
+ toolkitDirty:=make(chan struct{},1)
+ var toolkitProofs []toolkitHealthProof
  for {select{
  case <-sig:return nil
  case <-tick.C:
   c,e:=load();if e!=nil{continue}
+  select {case <-toolkitDirty:lastToolkitHealth=time.Time{};toolkitProofs=nil;lastHeartbeat=time.Time{};default:}
+  select {case toolkitProofs=<-toolkitHealthResults:
+   toolkitHealthRunning=false;lastToolkitHealth=time.Now();lastHeartbeat=time.Time{}
+  default:}
+  if !toolkitHealthRunning&&len(fabricBusy)==0&&toolkitHealthCheckDue(lastToolkitHealth,time.Now()){
+   toolkitHealthRunning=true
+   go func(){toolkitHealthResults<-checkToolkitHealth()}()
+  }
   if time.Since(lastHeartbeat)>30*time.Second{
    if time.Since(lastInventory)>2*time.Minute{
-    e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"webClient":dashboardReport(),"fabricCapabilities":nativeFabricCapabilities,"packages":packages()},nil);lastInventory=time.Now()
-   }else{e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"webClient":dashboardReport(),"fabricCapabilities":nativeFabricCapabilities},nil)}
+    e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"webClient":dashboardReport(),"fabricCapabilities":nativeFabricCapabilities,"toolkitBuildReadiness":toolkitProofs,"packages":packages()},nil);lastInventory=time.Now()
+   }else{e=post(c.Controller,"/api/agent/heartbeat",c.Token,map[string]any{"id":c.ID,"hostVersion":version,"webClient":dashboardReport(),"fabricCapabilities":nativeFabricCapabilities,"toolkitBuildReadiness":toolkitProofs},nil)}
    if e!=nil{log.Printf("heartbeat: %v",e)}else{dashHeartbeat()};lastHeartbeat=time.Now()
   }
   // Read-only discovery occurs on startup and every minute. An unreadable
@@ -142,11 +156,12 @@ func run()error{
    lastDevices=time.Now()
   }
   if len(storageBusy)>0{continue}
-  if len(fabricBusy)==0{
+  if len(fabricBusy)==0&&!toolkitHealthRunning{
    fabricBusy<-struct{}{}
    go func(host config){
     defer func(){<-fabricBusy}()
     if err:=pollFabric(host);err!=nil{log.Printf("fabric job polling: %v",err)}
+    select{case <-toolkitInstallChanged:select{case toolkitDirty<-struct{}{}:default:};default:}
    }(c)
   }
   var out struct{Action *action `json:"action"`}
@@ -409,6 +424,7 @@ func executeFabricJob(c config,job fabricJob)error{
     message,err=installArduinoCLI()
    case "sdk.esp_idf.install":
     message,err=installESPIdf(job.Parameters.Version)
+    select{case toolkitInstallChanged<-struct{}{}:default:}
    case "firmware.esp_idf.smoke_build":
     message,err=buildESPIdfSmoke(c,job.ID,job.Parameters.Version)
    case "firmware.esp_idf.probe":

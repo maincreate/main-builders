@@ -186,7 +186,7 @@ func checkESPIdfVersion(eimBinary,version string)error{
  return nil
 }
 var espPackages=[]string{
- "git","cmake","ninja-build","flex","bison","gperf","ccache",
+ "git","build-essential","cmake","ninja-build","flex","bison","gperf","ccache",
  "libffi-dev","libssl-dev","dfu-util","libusb-1.0-0",
  "python3-venv","python3-pip","python3-setuptools","python3-wheel",
  "xz-utils","unzip",
@@ -195,7 +195,7 @@ func ensureEspPrerequisites(ctx context.Context,home string)error{
  // Linux EIM never installs missing OS prerequisites. Use only the configured
  // Debian repository and a fixed, reviewed package list; no remote script.
  if _,e:=exec.LookPath("apt-get");e!=nil{return errors.New("ESP-IDF requires Debian apt-get")}
- required:=[]string{"git","cmake","ninja","flex","bison","gperf","python3","unzip"}
+ required:=[]string{"git","cc","cmake","ninja","flex","bison","gperf","python3","unzip"}
  missing:=false
  for _,name:=range required{if _,e:=exec.LookPath(name);e!=nil{missing=true}}
  if !missing{
@@ -231,6 +231,9 @@ func installESPIdf(version string)(string,error){
  if err:=prepareEIMHome(home);err!=nil{return "",err}
  bin,err:=installPinnedEIM();if err!=nil{return "",fmt.Errorf("pinned EIM bootstrap: %w",err)}
  if checkESPIdfVersion(bin,version)==nil{
+  ctx,cancel:=context.WithTimeout(context.Background(),20*time.Minute);defer cancel()
+  if err=ensureEspPrerequisites(ctx,home);err!=nil{return "",err}
+  if err=provisionESPBuildLauncher(version);err!=nil{return "",err}
   return "ESP-IDF v"+version+" already installed and verified using EIM CLI "+eimVersion,nil
  }
  if err=verifyEspDiskSpace();err!=nil{return "",err}
@@ -241,5 +244,6 @@ func installESPIdf(version string)(string,error){
   "--skip-components-download","true")
  if err!=nil{return "",fmt.Errorf("ESP-IDF v%s installation: %w",version,err)}
  if err=checkESPIdfVersion(bin,version);err!=nil{return "",fmt.Errorf("ESP-IDF v%s post-install verification: %w",version,err)}
+ if err=provisionESPBuildLauncher(version);err!=nil{return "",err}
  return "ESP-IDF v"+version+" installed, activated, and verified with pinned EIM CLI "+eimVersion,nil
 }
