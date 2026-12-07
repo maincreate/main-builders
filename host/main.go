@@ -23,9 +23,9 @@ import (
  "time"
 )
 
-const version="0.8.42"
+const version="0.8.43"
 var toolkitInstallChanged=make(chan struct{},1)
-var nativeFabricCapabilities=[]string{"host.snapshot","host.power.get","host.power.set","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.live_sample","camera.record.arm","camera.record.read","camera.record.stop","camera.settings.get","camera.settings.set","sdk.camera.install"}
+var nativeFabricCapabilities=[]string{"device.serial.capture.start","device.serial.capture.read","device.serial.capture.stop","host.snapshot","host.power.get","host.power.set","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.live_sample","camera.record.arm","camera.record.read","camera.record.stop","camera.settings.get","camera.settings.set","sdk.camera.install"}
 var dataDir=getenv("MAIN_HOST_DATA_DIR","/var/lib/maincreate")
 var configPath=filepath.Join(dataDir,"host.json")
 var httpClient=&http.Client{Timeout:35*time.Second}
@@ -343,7 +343,7 @@ func main(){
 // filters by declared capabilities, so this process never claims firmware or
 // installer jobs that need their own reviewed adapters.
 type fabricStep struct{ Capability string }
-type fabricJob struct{ ID string; Parameters struct{Backend string;Mode string;USBCurrentMode string `json:"usb_current_mode"`;SupplyConfirmed string `json:"supply_confirmed"`;Exposure string `json:"exposure_us"`;ISO string `json:"iso"`;Compensation string;CameraID string `json:"camera_id"`;PipelineMode string `json:"pipeline_mode"`;FrameCount string `json:"frame_count"`;RecordingID string `json:"recording_id"`;DurationSeconds string `json:"duration_seconds"`;SampleFPS string `json:"sample_fps"`;CaptureFPS string `json:"capture_fps"`;StartIndex string `json:"start_index"`;Stride string `json:"stride"`;Version string;Port string;ExpectedMAC string `json:"expected_mac"`;SourceJobID string `json:"source_job_id"`;BackupJobID string `json:"backup_job_id"`;SecurityJobID string `json:"security_job_id"`}; Steps []fabricStep }
+type fabricJob struct{ ID string; Parameters struct{Backend string;Mode string;USBCurrentMode string `json:"usb_current_mode"`;SupplyConfirmed string `json:"supply_confirmed"`;Exposure string `json:"exposure_us"`;ISO string `json:"iso"`;Compensation string;CameraID string `json:"camera_id"`;PipelineMode string `json:"pipeline_mode"`;FrameCount string `json:"frame_count"`;RecordingID string `json:"recording_id"`;DurationSeconds string `json:"duration_seconds"`;SampleFPS string `json:"sample_fps"`;CaptureFPS string `json:"capture_fps"`;StartIndex string `json:"start_index"`;Stride string `json:"stride"`;Version string;Port string;SerialCaptureID string `json:"serial_capture_id"`;Baud string;ExpectedMAC string `json:"expected_mac"`;SourceJobID string `json:"source_job_id"`;BackupJobID string `json:"backup_job_id"`;SecurityJobID string `json:"security_job_id"`}; Steps []fabricStep }
 
 func hostSnapshot(c config)([]byte,error){
  if runtime.GOOS!="linux"{return nil,errors.New("host snapshot requires Linux")}
@@ -403,6 +403,12 @@ func executeFabricJob(c config,job fabricJob)error{
    var err error
    var message string
    switch step.Capability{
+   case "device.serial.capture.start":
+    message,err=startSerialCapture(job.ID,job.Parameters.Port,job.Parameters.Baud,job.Parameters.DurationSeconds)
+   case "device.serial.capture.read":
+    message,err=readSerialCapture(c,job.ID,job.Parameters.SerialCaptureID)
+   case "device.serial.capture.stop":
+    message,err=stopSerialCapture(job.Parameters.SerialCaptureID)
    case "sdk.camera.install":
     message,err=installCameraDependencies(job.Parameters.Backend)
    case "camera.discover":
@@ -445,12 +451,16 @@ func executeFabricJob(c config,job fabricJob)error{
    case "firmware.esp_idf.smoke_build":
     message,err=buildESPIdfSmoke(c,job.ID,job.Parameters.Version)
    case "firmware.esp_idf.probe":
+    if serialCaptureBusy(job.Parameters.Port){err=errors.New("stop active serial capture before accessing device with esptool");break}
     message,err=probeESP32Managed(c,job.ID,job.Parameters.Port)
    case "firmware.esp_idf.backup":
+    if serialCaptureBusy(job.Parameters.Port){err=errors.New("stop active serial capture before accessing device with esptool");break}
     message,err=backupESP32Managed(c,job.ID,job.Parameters.Port,job.Parameters.ExpectedMAC)
    case "firmware.esp_idf.security_preflight":
+    if serialCaptureBusy(job.Parameters.Port){err=errors.New("stop active serial capture before accessing device with esptool");break}
     message,err=esp32SecurityPreflight(c,job.ID,job.Parameters.Port,job.Parameters.ExpectedMAC)
    case "firmware.esp_idf.flash":
+    if serialCaptureBusy(job.Parameters.Port){err=errors.New("stop active serial capture before accessing device with esptool");break}
     recordFlashEvent(job.ID,"flash_started")
     message,err=flashESP32Managed(c,job.ID,job.Parameters.Port,job.Parameters.ExpectedMAC,job.Parameters.SourceJobID,job.Parameters.BackupJobID,job.Parameters.SecurityJobID)
     if err==nil{recordFlashEvent(job.ID,"flash_finished")}else{recordFlashEvent(job.ID,"flash_failed")}
