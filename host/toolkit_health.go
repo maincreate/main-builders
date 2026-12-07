@@ -4,7 +4,6 @@ import (
  "context"
  "os"
  "os/exec"
- "path/filepath"
  "strings"
  "time"
 )
@@ -31,7 +30,9 @@ func checkToolkitHealth() []toolkitHealthProof {
  for _,release:=range []string{"5.5.6","6.1.1"} {
   if _,err:=os.Stat(espVersionPath(release));err!=nil{continue}
   proof:=toolkitHealthProof{Family:"esp-idf",Version:release,State:"failed",RunnerIdentity:"maincreate-runner",HostVersion:version}
-  launcher:=filepath.Join("/opt/maincreate/toolkits/esp-idf",release,"bin","maincreate-build")
+  launcher:=espRunnerLauncher(release)
+  marker,err:=os.ReadFile(launcher+".validated")
+  if err!=nil||strings.TrimSpace(string(marker))!=version{proof.VerifiedAt=time.Now().UTC().Format(time.RFC3339);proofs=append(proofs,proof);continue}
   // This fixed, root-provisioned launcher must support a lightweight check
   // and must never run project code as root.
   ctx,cancel:=context.WithTimeout(context.Background(),60*time.Second)
@@ -40,7 +41,7 @@ func checkToolkitHealth() []toolkitHealthProof {
   cmd.Env=[]string{"PATH=/usr/bin:/bin","HOME=/var/lib/maincreate-runner","LANG=C"}
   var output eimTail
   cmd.Stdout=&output;cmd.Stderr=&output
-  if err:=cmd.Run();err==nil&&strings.TrimSpace(string(output.content))=="ESP-IDF v"+release+" ready" {proof.State="ready"}
+  if err:=cmd.Run();err==nil&&strings.HasSuffix(strings.TrimSpace(string(output.content)),"ESP-IDF v"+release+" ready") {proof.State="ready"}
   cancel()
   proof.VerifiedAt=time.Now().UTC().Format(time.RFC3339)
   proofs=append(proofs,proof)
