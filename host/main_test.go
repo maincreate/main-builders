@@ -52,7 +52,8 @@ func TestManagedFabricSnapshotLifecycle(t *testing.T){
   switch r.URL.Path{
   case "/api/agent/jobs/claim":
    caps,ok:=body["capabilities"].([]any)
-   if !ok||len(caps)!=20||caps[0]!="host.snapshot"||caps[1]!="host.power.get"||caps[2]!="host.power.set"||caps[3]!="sdk.arduino_cli.install"||caps[4]!="sdk.esp_idf.install"||caps[5]!="firmware.esp_idf.smoke_build"||caps[6]!="firmware.esp_idf.probe"||caps[7]!="firmware.esp_idf.backup"||caps[8]!="firmware.esp_idf.security_preflight"||caps[9]!="firmware.esp_idf.flash"||caps[10]!="camera.discover"||caps[11]!="camera.snapshot"||caps[12]!="camera.observe"||caps[13]!="camera.live_sample"||caps[14]!="camera.record.arm"||caps[15]!="camera.record.read"||caps[16]!="camera.record.stop"||caps[17]!="camera.settings.get"||caps[18]!="camera.settings.set"||caps[19]!="sdk.camera.install"{t.Errorf("unexpected capability filter: %v",body["capabilities"])}
+   expected:=[]string{"device.serial.capture.start","device.serial.capture.read","device.serial.capture.stop","host.snapshot","host.power.get","host.power.set","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.live_sample","camera.record.arm","camera.record.read","camera.record.stop","camera.settings.get","camera.settings.set","sdk.camera.install"}
+   if !ok||len(caps)!=len(expected){t.Errorf("unexpected capability filter: %v",body["capabilities"])}else{for i,name:=range expected{if caps[i]!=name{t.Errorf("unexpected capability at %d: %v",i,caps[i])}}}
    _=json.NewEncoder(w).Encode(map[string]any{"job":map[string]any{
     "id":jobID,"steps":[]map[string]string{{"capability":"host.snapshot"}}}})
   case "/api/agent/assets":
