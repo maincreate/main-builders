@@ -21,6 +21,8 @@ import (
 // Explicitly enabled per-attachment sessions. Rolling mode is indefinite,
 // with age and byte ceilings; never attach to an unknown USB identity.
 const serialBufferLimit=256*1024
+const serialRollingDefault=1024*1024
+const serialRollingMax=1024*1024
 const serialRollingRetention=time.Hour
 const serialMaxSessions=8
 type serialEntry struct{at time.Time;size int}
@@ -29,6 +31,7 @@ type serialCapture struct {
  ioMu sync.Mutex
  fd int
  rolling bool
+ byteLimit int
  entries []serialEntry
  expired int64
  id,port,identity,baud string
@@ -87,13 +90,19 @@ func (s *serialCapture) dropFirstLocked(expired bool){
 func (s *serialCapture) pruneLocked(now time.Time){
  for len(s.entries)>0&&!s.entries[0].at.After(now.Add(-serialRollingRetention)){s.dropFirstLocked(true)}
 }
+func (s *serialCapture) limit()int{if s.byteLimit>0{return s.byteLimit};return serialBufferLimit}
+func rollingSerialLimit(value string)(int,error){
+ switch value{case "":return serialRollingDefault,nil;case "64":return 64*1024,nil;case "256":return 256*1024,nil;case "512":return 512*1024,nil;case "1024":return serialRollingMax,nil}
+ return 0,errors.New("serial buffer limit must be 64, 256, 512 or 1024 KiB")
+}
 func (s *serialCapture) appendLocked(data []byte,now time.Time,deviceData bool){
  if deviceData{s.received+=int64(len(data))}
  s.pruneLocked(now)
  entry:=append([]byte("["+now.UTC().Format(time.RFC3339Nano)+"] "),data...)
  if len(entry)==0||entry[len(entry)-1]!='\n'{entry=append(entry,'\n')}
- if len(entry)>serialBufferLimit{s.dropped+=int64(len(entry)-serialBufferLimit);entry=entry[len(entry)-serialBufferLimit:]}
- for len(s.log)+len(entry)>serialBufferLimit&&len(s.entries)>0{s.dropFirstLocked(false)}
+ limit:=s.limit()
+ if len(entry)>limit{s.dropped+=int64(len(entry)-limit);entry=entry[len(entry)-limit:]}
+ for len(s.log)+len(entry)>limit&&len(s.entries)>0{s.dropFirstLocked(false)}
  s.log=append(s.log,entry...);s.entries=append(s.entries,serialEntry{now,len(entry)})
 }
 func (s *serialCapture) event(message string){
@@ -145,13 +154,13 @@ func suspendSerialForTool(port string)(func(),error){
 }
 // Only enrollment settings persist across a restart, never the rolling logs.
 // Caller holds serialCaptureState; stopped or finite captures are not enrolled.
-type serialEnrollment struct{ID,Port,Identity,Baud string}
+type serialEnrollment struct{ID,Port,Identity,Baud string;ByteLimit int}
 func saveSerialEnrollmentsLocked(exclude string)error{
  rows:=[]serialEnrollment{}
  for _,s:=range serialCaptureState.sessions{
   if !s.rolling||s.id==exclude{continue}
   select{case <-s.stop:continue;default:}
-  rows=append(rows,serialEnrollment{s.id,s.port,s.identity,s.baud})
+  rows=append(rows,serialEnrollment{s.id,s.port,s.identity,s.baud,s.limit()})
  }
  data,err:=json.Marshal(rows);if err!=nil{return err}
  if err=os.MkdirAll(dataDir,0700);err!=nil{return err}
@@ -174,15 +183,18 @@ func restoreSerialEnrollments()error{
   baud,e:=serialBaud(r.Baud)
   if e!=nil||!smokeJobPattern.MatchString(r.ID)||!esp32PortName.MatchString(r.Port)||r.Identity==""||len(r.Identity)>1024{continue}
   if serialCaptureState.sessions[r.Port]!=nil{continue}
-  s:=&serialCapture{id:r.ID,port:r.Port,identity:r.Identity,baud:r.Baud,started:time.Now(),rolling:true,fd:-1,stop:make(chan struct{}),done:make(chan struct{})}
+  if r.ByteLimit==0{r.ByteLimit=serialRollingDefault};if r.ByteLimit<64*1024||r.ByteLimit>serialRollingMax{continue}
+  s:=&serialCapture{id:r.ID,port:r.Port,identity:r.Identity,baud:r.Baud,started:time.Now(),rolling:true,byteLimit:r.ByteLimit,fd:-1,stop:make(chan struct{}),done:make(chan struct{})}
   serialCaptureState.sessions[r.Port]=s;go s.run(baud)
  }
  return nil
 }
-func startSerialCapture(jobID,port,baudValue,durationValue string)(string,error){
+func startSerialCapture(jobID,port,baudValue,durationValue string)(string,error){return startSerialCaptureWithLimit(jobID,port,baudValue,durationValue,"")}
+func startSerialCaptureWithLimit(jobID,port,baudValue,durationValue,limitValue string)(string,error){
  if !smokeJobPattern.MatchString(jobID){return "",errors.New("invalid capture identity")}
  baud,err:=serialBaud(baudValue);if err!=nil{return "",err}
  rolling:=durationValue=="rolling"
+ limit:=serialBufferLimit;if rolling{limit,err=rollingSerialLimit(limitValue);if err!=nil{return "",err}}
  seconds,err:=strconv.Atoi(durationValue);if !rolling&&(err!=nil||seconds<10||seconds>1800){return "",errors.New("capture duration must be 10–1800 seconds or rolling")}
  serialCaptureState.Lock();defer serialCaptureState.Unlock()
  if serialCaptureState.sessions==nil{serialCaptureState.sessions=make(map[string]*serialCapture)}
@@ -192,11 +204,11 @@ func startSerialCapture(jobID,port,baudValue,durationValue string)(string,error)
  access:=syscall.O_RDONLY;if rolling{access=syscall.O_RDWR}
  fd,err:=openSerialMode(port,identity,baud,access);if err!=nil{return "",err}
  now:=time.Now();deadline:=time.Time{};if !rolling{deadline=now.Add(time.Duration(seconds)*time.Second)}
- s:=&serialCapture{id:jobID,port:port,identity:identity,baud:baudValue,started:now,deadline:deadline,connected:true,rolling:rolling,fd:fd,stop:make(chan struct{}),done:make(chan struct{})}
+ s:=&serialCapture{id:jobID,port:port,identity:identity,baud:baudValue,started:now,deadline:deadline,connected:true,rolling:rolling,byteLimit:limit,fd:fd,stop:make(chan struct{}),done:make(chan struct{})}
  serialCaptureState.sessions[port]=s
  if rolling{if err=saveSerialEnrollmentsLocked("");err!=nil{delete(serialCaptureState.sessions,port);syscall.Close(fd);return "",fmt.Errorf("persist serial enrollment: %w",err)}}
  go s.run(baud)
- return fmt.Sprintf("Serial capture %s armed on %s at %s baud; mode=%s, retention up to 60 minutes / 256 KiB",jobID,port,baudValue,durationValue),nil
+ return fmt.Sprintf("Serial capture %s armed on %s at %s baud; mode=%s, retention up to 60 minutes / %d KiB",jobID,port,baudValue,durationValue,limit/1024),nil
 }
 func getSerialCapture(id string)(*serialCapture,error){
  serialCaptureState.Lock();defer serialCaptureState.Unlock()
@@ -207,7 +219,7 @@ func listSerialCaptures(c config,jobID string)(string,error){
  serialCaptureState.Lock();defer serialCaptureState.Unlock()
  rows:=[]map[string]any{}
  for _,s:=range serialCaptureState.sessions{
-  s.mu.Lock();s.pruneLocked(time.Now());rows=append(rows,map[string]any{"capture_id":s.id,"port":s.port,"baud":s.baud,"rolling":s.rolling,"active":s.ended.IsZero(),"connected":s.connected,"retained_bytes":len(s.log),"started_at":s.started});s.mu.Unlock()
+  s.mu.Lock();s.pruneLocked(time.Now());rows=append(rows,map[string]any{"capture_id":s.id,"port":s.port,"baud":s.baud,"rolling":s.rolling,"active":s.ended.IsZero(),"connected":s.connected,"retained_bytes":len(s.log),"byte_limit":s.limit(),"expired_bytes":s.expired,"rolling_bytes_discarded":s.dropped,"started_at":s.started});s.mu.Unlock()
  }
  payload,err:=json.Marshal(rows);if err!=nil{return "",err}
  if err=uploadFabricAsset(c,jobID,"serial-sessions.json","application/json",payload);err!=nil{return "",err}
@@ -218,7 +230,7 @@ func readSerialCapture(c config,jobID,id string)(string,error){
  s.mu.Lock()
  s.pruneLocked(time.Now())
  raw:=append([]byte(nil),s.log...)
- report:=map[string]any{"capture_id":s.id,"port":s.port,"baud":s.baud,"started_at":s.started,"deadline":s.deadline,"ended_at":s.ended,"active":s.ended.IsZero(),"connected":s.connected,"device_bytes_received":s.received,"rolling_bytes_discarded":s.dropped,"expired_bytes":s.expired,"rolling":s.rolling,"retention_seconds":3600,"byte_limit":serialBufferLimit,"reconnects":s.reconnects,"log":strings.ToValidUTF8(string(raw),"\uFFFD")}
+ report:=map[string]any{"capture_id":s.id,"port":s.port,"baud":s.baud,"started_at":s.started,"deadline":s.deadline,"ended_at":s.ended,"active":s.ended.IsZero(),"connected":s.connected,"device_bytes_received":s.received,"rolling_bytes_discarded":s.dropped,"expired_bytes":s.expired,"rolling":s.rolling,"retention_seconds":3600,"byte_limit":s.limit(),"reconnects":s.reconnects,"log":strings.ToValidUTF8(string(raw),"\uFFFD")}
  received:=s.received;s.mu.Unlock()
  if !utf8.Valid(raw){report["raw_log_base64"]=base64.StdEncoding.EncodeToString(raw)}
  payload,err:=json.MarshalIndent(report,"","  ");if err!=nil{return "",err}

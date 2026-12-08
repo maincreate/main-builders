@@ -38,3 +38,12 @@ func TestSerialEnrollmentPersistence(t *testing.T){
  if err:=saveSerialEnrollmentsLocked(rows[0].ID);err!=nil{t.Fatal(err)}
  data,err=os.ReadFile(file);if err!=nil||string(data)!="[]"{t.Fatalf("disable not persisted %s %v",data,err)}
 }
+
+func TestRollingSerialBufferLimit(t *testing.T){
+ for _,v:=range []string{"","64","256","512","1024"}{if _,err:=rollingSerialLimit(v);err!=nil{t.Fatal(err)}}
+ for _,v:=range []string{"0","8192","-1","NaN"}{if _,err:=rollingSerialLimit(v);err==nil{t.Fatal("accepted",v)}}
+ s:=&serialCapture{byteLimit:64*1024};now:=time.Now()
+ s.appendLocked(bytes.Repeat([]byte("x"),64*1024),now,true)
+ s.appendLocked([]byte("recent"),now,true)
+ if len(s.log)>s.limit()||s.dropped==0||!bytes.Contains(s.log,[]byte("recent")){t.Fatal("configured limit violated")}
+}

@@ -11,3 +11,5 @@ func suspendSerialForTool(string)(func(),error){return func(){},nil}
 func listSerialCaptures(config,string)(string,error){return "",errors.New("serial capture requires Linux")}
 
 func restoreSerialEnrollments()error{return nil}
+
+func startSerialCaptureWithLimit(string,string,string,string,string)(string,error){return "",errors.New("serial capture requires Linux")}

@@ -344,7 +344,7 @@ func main(){
 // filters by declared capabilities, so this process never claims firmware or
 // installer jobs that need their own reviewed adapters.
 type fabricStep struct{ Capability string }
-type fabricJob struct{ ID string; Parameters struct{Backend string;Mode string;USBCurrentMode string `json:"usb_current_mode"`;SupplyConfirmed string `json:"supply_confirmed"`;Exposure string `json:"exposure_us"`;ISO string `json:"iso"`;Compensation string;CameraID string `json:"camera_id"`;PipelineMode string `json:"pipeline_mode"`;FrameCount string `json:"frame_count"`;RecordingID string `json:"recording_id"`;DurationSeconds string `json:"duration_seconds"`;SampleFPS string `json:"sample_fps"`;CaptureFPS string `json:"capture_fps"`;StartIndex string `json:"start_index"`;Stride string `json:"stride"`;Version string;Port string;SerialCaptureID string `json:"serial_capture_id"`;TouchX0 string `json:"x0"`;TouchY0 string `json:"y0"`;TouchX1 string `json:"x1"`;TouchY1 string `json:"y1"`;TouchDuration string `json:"duration_ms"`;Baud string;ExpectedMAC string `json:"expected_mac"`;SourceJobID string `json:"source_job_id"`;BackupJobID string `json:"backup_job_id"`;SecurityJobID string `json:"security_job_id"`}; Steps []fabricStep }
+type fabricJob struct{ ID string; Parameters struct{Backend string;Mode string;USBCurrentMode string `json:"usb_current_mode"`;SupplyConfirmed string `json:"supply_confirmed"`;Exposure string `json:"exposure_us"`;ISO string `json:"iso"`;Compensation string;CameraID string `json:"camera_id"`;PipelineMode string `json:"pipeline_mode"`;FrameCount string `json:"frame_count"`;RecordingID string `json:"recording_id"`;DurationSeconds string `json:"duration_seconds"`;SampleFPS string `json:"sample_fps"`;CaptureFPS string `json:"capture_fps"`;StartIndex string `json:"start_index"`;Stride string `json:"stride"`;Version string;Port string;SerialCaptureID string `json:"serial_capture_id"`;TouchX0 string `json:"x0"`;TouchY0 string `json:"y0"`;TouchX1 string `json:"x1"`;TouchY1 string `json:"y1"`;TouchDuration string `json:"duration_ms"`;Baud string;SerialBufferKiB string `json:"buffer_kib"`;ExpectedMAC string `json:"expected_mac"`;SourceJobID string `json:"source_job_id"`;BackupJobID string `json:"backup_job_id"`;SecurityJobID string `json:"security_job_id"`}; Steps []fabricStep }
 
 func hostSnapshot(c config)([]byte,error){
  if runtime.GOOS!="linux"{return nil,errors.New("host snapshot requires Linux")}
@@ -409,7 +409,7 @@ func executeFabricJob(c config,job fabricJob)error{
    case "device.serial.capture.start":
     message,err=startSerialCapture(job.ID,job.Parameters.Port,job.Parameters.Baud,job.Parameters.DurationSeconds)
    case "device.serial.capture.rolling.start":
-    message,err=startSerialCapture(job.ID,job.Parameters.Port,job.Parameters.Baud,"rolling")
+    message,err=startSerialCaptureWithLimit(job.ID,job.Parameters.Port,job.Parameters.Baud,"rolling",job.Parameters.SerialBufferKiB)
    case "device.serial.capture.list":
     message,err=listSerialCaptures(c,job.ID)
    case "device.serial.capture.read":
