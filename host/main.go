@@ -25,7 +25,7 @@ import (
 
 const version="0.8.44"
 var toolkitInstallChanged=make(chan struct{},1)
-var nativeFabricCapabilities=[]string{"device.input.touch","device.serial.capture.start","device.serial.capture.list","device.serial.capture.read","device.serial.capture.stop","host.snapshot","host.power.get","host.power.set","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.live_sample","camera.record.arm","camera.record.read","camera.record.stop","camera.settings.get","camera.settings.set","sdk.camera.install"}
+var nativeFabricCapabilities=[]string{"device.input.touch","device.serial.capture.start","device.serial.capture.rolling.start","device.serial.capture.list","device.serial.capture.read","device.serial.capture.stop","host.snapshot","host.power.get","host.power.set","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.live_sample","camera.record.arm","camera.record.read","camera.record.stop","camera.settings.get","camera.settings.set","sdk.camera.install"}
 var dataDir=getenv("MAIN_HOST_DATA_DIR","/var/lib/maincreate")
 var configPath=filepath.Join(dataDir,"host.json")
 var httpClient=&http.Client{Timeout:35*time.Second}
@@ -408,6 +408,8 @@ func executeFabricJob(c config,job fabricJob)error{
     message,err=executeSyntheticTouch(c,job.ID,job.Parameters.Port,job.Parameters.Baud,job.Parameters.TouchX0,job.Parameters.TouchY0,job.Parameters.TouchX1,job.Parameters.TouchY1,job.Parameters.TouchDuration)
    case "device.serial.capture.start":
     message,err=startSerialCapture(job.ID,job.Parameters.Port,job.Parameters.Baud,job.Parameters.DurationSeconds)
+   case "device.serial.capture.rolling.start":
+    message,err=startSerialCapture(job.ID,job.Parameters.Port,job.Parameters.Baud,"rolling")
    case "device.serial.capture.list":
     message,err=listSerialCaptures(c,job.ID)
    case "device.serial.capture.read":

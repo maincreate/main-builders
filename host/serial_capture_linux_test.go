@@ -1,7 +1,7 @@
 //go:build linux
 
 package main
-import ("bytes";"testing";"time")
+import ("bytes";"testing";"time";"os";"path/filepath";"encoding/json")
 func TestSerialCaptureRing(t *testing.T){
  s:=&serialCapture{};now:=time.Unix(0,0)
  s.appendLocked(bytes.Repeat([]byte("a"),serialBufferLimit),now,true)
@@ -21,4 +21,20 @@ func TestSerialCaptureAgeRetention(t *testing.T){
  if bytes.Contains(s.log,[]byte("old"))||!bytes.Contains(s.log,[]byte("recent"))||s.expired==0{t.Fatal("age retention failed")}
  s.pruneLocked(now.Add(time.Hour))
  if len(s.log)!=0||len(s.entries)!=0{t.Fatal("idle expiry failed")}
+}
+
+func TestSerialEnrollmentPersistence(t *testing.T){
+ oldDir:=dataDir;dataDir=t.TempDir();defer func(){dataDir=oldDir}()
+ serialCaptureState.Lock();defer serialCaptureState.Unlock()
+ oldSessions:=serialCaptureState.sessions;defer func(){serialCaptureState.sessions=oldSessions}()
+ serialCaptureState.sessions=map[string]*serialCapture{
+ "/dev/ttyACM0":{id:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",port:"/dev/ttyACM0",identity:"device-a",baud:"115200",rolling:true,stop:make(chan struct{})},
+ "/dev/ttyACM1":{id:"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",port:"/dev/ttyACM1",identity:"device-b",baud:"115200",stop:make(chan struct{})},
+ }
+ if err:=saveSerialEnrollmentsLocked("");err!=nil{t.Fatal(err)}
+ file:=filepath.Join(dataDir,"serial-enrollments.json")
+ data,err:=os.ReadFile(file);if err!=nil{t.Fatal(err)}
+ var rows []serialEnrollment;if err=json.Unmarshal(data,&rows);err!=nil||len(rows)!=1||rows[0].Identity!="device-a"{t.Fatalf("unexpected enrollments %s %v",data,err)}
+ if err:=saveSerialEnrollmentsLocked(rows[0].ID);err!=nil{t.Fatal(err)}
+ data,err=os.ReadFile(file);if err!=nil||string(data)!="[]"{t.Fatalf("disable not persisted %s %v",data,err)}
 }
