@@ -63,10 +63,20 @@ func runFlashCommand(ctx context.Context,home,eim,port,command string)(string,er
   "v"+flashVersion)
 }
 
+// Keep CLI spelling tied to the managed target SDK: IDF 5.5.6 ships
+// esptool v4, whereas IDF 6.1.1 uses esptool v5.
+func flashCommandNames(target string)(write,verify string,err error){
+ switch target{
+ case "esp32s3":return "write_flash","verify_flash",nil
+ case "esp32p4":return "write-flash","verify-flash",nil
+ default:return "","",errors.New("unsupported flash target")
+ }
+}
 func flashWriteArgs(target string,paths map[string]string)([]string,error){
  boot:="0x0"
  switch target{case "esp32s3":case "esp32p4":boot="0x2000";default:return nil,errors.New("unsupported flash target")}
- args:=[]string{"write-flash"}
+ write,_,err:=flashCommandNames(target);if err!=nil{return nil,err}
+ args:=[]string{write}
  for i,name:=range flashNames(target){
   path:=paths[name]
   if path==""||!filepath.IsAbs(path)||filepath.Base(path)!=name||strings.ContainsAny(path," \t\r\n"){return nil,fmt.Errorf("invalid staged image path for %s",name)}
@@ -126,9 +136,10 @@ func flashESP32Managed(c config,jobID,port,expectedMAC,sourceJobID,backupJobID,s
   return "",fmt.Errorf("%s flash failed: %w",identity.Chip,err)
  }
  // Readback comparison is mandatory, and failure is never reported as success.
+ _,verify,err:=flashCommandNames(target);if err!=nil{return "",err}
  for _,pair:=range pairs{
   verifyCtx,verifyCancel:=context.WithTimeout(context.Background(),90*time.Second)
-  _,verifyErr:=run(verifyCtx,"verify-flash "+pair.offset+" "+paths[pair.name])
+  _,verifyErr:=run(verifyCtx,verify+" "+pair.offset+" "+paths[pair.name])
   verifyCancel()
   if verifyErr!=nil{return "",fmt.Errorf("%s post-write readback verification failed for %s: %w",identity.Chip,pair.name,verifyErr)}
  }

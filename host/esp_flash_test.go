@@ -67,9 +67,17 @@ func TestFlashWriteArgsTargets(t *testing.T){
   for _,name:=range flashNames(target){paths[name]="/tmp/"+name}
   args,err:=flashWriteArgs(target,paths);if err!=nil{t.Fatal(err)}
   boot:="0x0";if target=="esp32p4"{boot="0x2000"}
-  want:=[]string{"write-flash",boot,"/tmp/"+target+"-bootloader.bin","0x8000","/tmp/"+target+"-partitions.bin","0x10000","/tmp/"+target+"-firmware.bin"}
+  write:="write_flash";if target=="esp32p4"{write="write-flash"}
+  want:=[]string{write,boot,"/tmp/"+target+"-bootloader.bin","0x8000","/tmp/"+target+"-partitions.bin","0x10000","/tmp/"+target+"-firmware.bin"}
   if strings.Join(args," ")!=strings.Join(want," "){t.Fatalf("unexpected arguments: %v",args)}
   delete(paths,target+"-firmware.bin")
   if _,err:=flashWriteArgs(target,paths);err==nil{t.Fatal("accepted missing staged file")}
  }
+}
+
+func TestFlashCommandNames(t *testing.T){
+ for _,tc:=range []struct{target,write,verify string}{{"esp32s3","write_flash","verify_flash"},{"esp32p4","write-flash","verify-flash"}}{
+  write,verify,err:=flashCommandNames(tc.target);if err!=nil||write!=tc.write||verify!=tc.verify{t.Fatalf("unexpected command names for %s: %s %s %v",tc.target,write,verify,err)}
+ }
+ if _,_,err:=flashCommandNames("esp32");err==nil{t.Fatal("accepted unsupported target")}
 }
