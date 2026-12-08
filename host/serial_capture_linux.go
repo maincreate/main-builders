@@ -105,7 +105,7 @@ func (s *serialCapture) closeLocked(){
 }
 func (s *serialCapture) run(baud uint32){
  defer func(){s.ioMu.Lock();s.closeLocked();s.ioMu.Unlock();s.mu.Lock();s.ended=time.Now();s.appendLocked([]byte("[capture] session ended"),s.ended,false);s.mu.Unlock();close(s.done)}()
- s.event("serial session opened")
+ s.event("serial session started; original identity required for attachment")
  buf:=make([]byte,4096);nextCheck:=time.Now().Add(time.Second);nextRetry:=time.Time{}
  access:=syscall.O_RDONLY;if s.rolling{access=syscall.O_RDWR}
  for s.rolling||time.Now().Before(s.deadline){
@@ -143,6 +143,42 @@ func suspendSerialForTool(port string)(func(),error){
  s.closeLocked();s.event("serial suspended for exclusive device tool")
  return func(){s.event("exclusive device tool released; reconnect pending");s.ioMu.Unlock()},nil
 }
+// Only enrollment settings persist across a restart, never the rolling logs.
+// Caller holds serialCaptureState; stopped or finite captures are not enrolled.
+type serialEnrollment struct{ID,Port,Identity,Baud string}
+func saveSerialEnrollmentsLocked(exclude string)error{
+ rows:=[]serialEnrollment{}
+ for _,s:=range serialCaptureState.sessions{
+  if !s.rolling||s.id==exclude{continue}
+  select{case <-s.stop:continue;default:}
+  rows=append(rows,serialEnrollment{s.id,s.port,s.identity,s.baud})
+ }
+ data,err:=json.Marshal(rows);if err!=nil{return err}
+ if err=os.MkdirAll(dataDir,0700);err!=nil{return err}
+ f,err:=os.CreateTemp(dataDir,"serial-enrollments-*");if err!=nil{return err}
+ name:=f.Name();defer os.Remove(name)
+ if _,err=f.Write(data);err!=nil{f.Close();return err}
+ if err=f.Sync();err!=nil{f.Close();return err}
+ if err=f.Close();err!=nil{return err}
+ return os.Rename(name,filepath.Join(dataDir,"serial-enrollments.json"))
+}
+func restoreSerialEnrollments()error{
+ serialCaptureState.Lock();defer serialCaptureState.Unlock()
+ data,err:=os.ReadFile(filepath.Join(dataDir,"serial-enrollments.json"))
+ if os.IsNotExist(err){return nil};if err!=nil{return err}
+ if len(data)>64*1024{return errors.New("serial enrollment file exceeds limit")}
+ var rows []serialEnrollment;if err=json.Unmarshal(data,&rows);err!=nil{return err}
+ if len(rows)>serialMaxSessions{return errors.New("serial enrollment limit exceeded")}
+ if serialCaptureState.sessions==nil{serialCaptureState.sessions=make(map[string]*serialCapture)}
+ for _,r:=range rows{
+  baud,e:=serialBaud(r.Baud)
+  if e!=nil||!smokeJobPattern.MatchString(r.ID)||!esp32PortName.MatchString(r.Port)||r.Identity==""||len(r.Identity)>1024{continue}
+  if serialCaptureState.sessions[r.Port]!=nil{continue}
+  s:=&serialCapture{id:r.ID,port:r.Port,identity:r.Identity,baud:r.Baud,started:time.Now(),rolling:true,fd:-1,stop:make(chan struct{}),done:make(chan struct{})}
+  serialCaptureState.sessions[r.Port]=s;go s.run(baud)
+ }
+ return nil
+}
 func startSerialCapture(jobID,port,baudValue,durationValue string)(string,error){
  if !smokeJobPattern.MatchString(jobID){return "",errors.New("invalid capture identity")}
  baud,err:=serialBaud(baudValue);if err!=nil{return "",err}
@@ -157,7 +193,9 @@ func startSerialCapture(jobID,port,baudValue,durationValue string)(string,error)
  fd,err:=openSerialMode(port,identity,baud,access);if err!=nil{return "",err}
  now:=time.Now();deadline:=time.Time{};if !rolling{deadline=now.Add(time.Duration(seconds)*time.Second)}
  s:=&serialCapture{id:jobID,port:port,identity:identity,baud:baudValue,started:now,deadline:deadline,connected:true,rolling:rolling,fd:fd,stop:make(chan struct{}),done:make(chan struct{})}
- serialCaptureState.sessions[port]=s;go s.run(baud)
+ serialCaptureState.sessions[port]=s
+ if rolling{if err=saveSerialEnrollmentsLocked("");err!=nil{delete(serialCaptureState.sessions,port);syscall.Close(fd);return "",fmt.Errorf("persist serial enrollment: %w",err)}}
+ go s.run(baud)
  return fmt.Sprintf("Serial capture %s armed on %s at %s baud; mode=%s, retention up to 60 minutes / 256 KiB",jobID,port,baudValue,durationValue),nil
 }
 func getSerialCapture(id string)(*serialCapture,error){
@@ -189,6 +227,6 @@ func readSerialCapture(c config,jobID,id string)(string,error){
 }
 func stopSerialCapture(id string)(string,error){
  s,err:=getSerialCapture(id);if err!=nil{return "",err}
- s.once.Do(func(){close(s.stop)})
+ if s.rolling{serialCaptureState.Lock();err=saveSerialEnrollmentsLocked(s.id);if err==nil{s.once.Do(func(){close(s.stop)})};serialCaptureState.Unlock();if err!=nil{return "",fmt.Errorf("remove serial enrollment: %w",err)}}else{s.once.Do(func(){close(s.stop)})}
  select{case <-s.done:return "Serial capture stopped; retained buffer available",nil;case <-time.After(2*time.Second):return "",errors.New("serial capture stop timed out")}
 }

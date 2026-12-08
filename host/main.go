@@ -115,6 +115,7 @@ func report(c config,id string,ok bool,message string)error{
 func run()error{
  stopDashboard:=startDashboard();defer stopDashboard()
  if _,e:=load();e!=nil{log.Print("Unpaired; waiting for controller enrollment")}
+ if e:=restoreSerialEnrollments();e!=nil{log.Printf("Serial enrollment restore: %v",e)}
  sig:=make(chan os.Signal,1);signal.Notify(sig,syscall.SIGTERM,syscall.SIGINT);stopAdvertising:=advertise();defer stopAdvertising()
  tick:=time.NewTicker(10*time.Second);defer tick.Stop()
  storageBusy:=make(chan struct{},1)
