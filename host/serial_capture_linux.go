@@ -51,10 +51,11 @@ func serialUSBIdentity(port string)(string,error){
  }
  return "",errors.New("USB serial device identity unavailable")
 }
-func openSerialReceive(port,identity string,baud uint32)(int,error){
+func openSerialReceive(port,identity string,baud uint32)(int,error){return openSerialMode(port,identity,baud,syscall.O_RDONLY)}
+func openSerialMode(port,identity string,baud uint32,access int)(int,error){
  if err:=validateESP32Port(port);err!=nil{return -1,err}
  before,err:=serialUSBIdentity(port);if err!=nil||before!=identity{return -1,errors.New("USB serial identity changed")}
- fd,err:=syscall.Open(port,syscall.O_RDONLY|syscall.O_NOCTTY|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_NOFOLLOW,0);if err!=nil{return -1,err}
+ fd,err:=syscall.Open(port,access|syscall.O_NOCTTY|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_NOFOLLOW,0);if err!=nil{return -1,err}
  var stat syscall.Stat_t
  if err=syscall.Fstat(fd,&stat);err!=nil||stat.Mode&syscall.S_IFMT!=syscall.S_IFCHR{syscall.Close(fd);return -1,errors.New("serial handle not a character device")}
  var term syscall.Termios
