@@ -63,10 +63,17 @@ func runFlashCommand(ctx context.Context,home,eim,port,command string)(string,er
   "v"+flashVersion)
 }
 
+// SDK selection is pinned by flashTargetForIdentity: S3 uses esptool 4.x,
+// P4 uses the newer hyphenated esptool CLI. Do not retry writes with alternate syntax.
+func flashCommands(target string)(write,verify string,err error){
+ switch target{case "esp32s3":return "write_flash","verify_flash",nil;case "esp32p4":return "write-flash","verify-flash",nil;default:return "","",errors.New("unsupported flash target")}
+}
+
 func flashWriteArgs(target string,paths map[string]string)([]string,error){
  boot:="0x0"
  switch target{case "esp32s3":case "esp32p4":boot="0x2000";default:return nil,errors.New("unsupported flash target")}
- args:=[]string{"write-flash"}
+ write,_,err:=flashCommands(target);if err!=nil{return nil,err}
+ args:=[]string{write}
  for i,name:=range flashNames(target){
   path:=paths[name]
   if path==""||!filepath.IsAbs(path)||filepath.Base(path)!=name||strings.ContainsAny(path," \t\r\n"){return nil,fmt.Errorf("invalid staged image path for %s",name)}
@@ -119,6 +126,7 @@ func flashESP32Managed(c config,jobID,port,expectedMAC,sourceJobID,backupJobID,s
  bootOffset:="0x0";if target=="esp32p4"{bootOffset="0x2000"}
  pairs:=[]struct{offset,name string}{{bootOffset,target+"-bootloader.bin"},{"0x8000",target+"-partitions.bin"},{"0x10000",target+"-firmware.bin"}}
  args,err:=flashWriteArgs(target,paths);if err!=nil{return "",err}
+ _,verifyCommand,err:=flashCommands(target);if err!=nil{return "",err}
  ctx,cancel:=context.WithTimeout(context.Background(),8*time.Minute)
  defer cancel()
  command:=strings.Join(args," ")
@@ -128,7 +136,7 @@ func flashESP32Managed(c config,jobID,port,expectedMAC,sourceJobID,backupJobID,s
  // Readback comparison is mandatory, and failure is never reported as success.
  for _,pair:=range pairs{
   verifyCtx,verifyCancel:=context.WithTimeout(context.Background(),90*time.Second)
-  _,verifyErr:=run(verifyCtx,"verify-flash "+pair.offset+" "+paths[pair.name])
+  _,verifyErr:=run(verifyCtx,verifyCommand+" "+pair.offset+" "+paths[pair.name])
   verifyCancel()
   if verifyErr!=nil{return "",fmt.Errorf("%s post-write readback verification failed for %s: %w",identity.Chip,pair.name,verifyErr)}
  }

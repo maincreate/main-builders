@@ -67,9 +67,16 @@ func TestFlashWriteArgsTargets(t *testing.T){
   for _,name:=range flashNames(target){paths[name]="/tmp/"+name}
   args,err:=flashWriteArgs(target,paths);if err!=nil{t.Fatal(err)}
   boot:="0x0";if target=="esp32p4"{boot="0x2000"}
-  want:=[]string{"write-flash",boot,"/tmp/"+target+"-bootloader.bin","0x8000","/tmp/"+target+"-partitions.bin","0x10000","/tmp/"+target+"-firmware.bin"}
+  write,verify,err:=flashCommands(target);if err!=nil{t.Fatal(err)}
+  expectedWrite,expectedVerify:="write_flash","verify_flash";if target=="esp32p4"{expectedWrite,expectedVerify="write-flash","verify-flash"}
+  if write!=expectedWrite||verify!=expectedVerify{t.Fatalf("wrong CLI dialect for %s: %s %s",target,write,verify)}
+  want:=[]string{expectedWrite,boot,"/tmp/"+target+"-bootloader.bin","0x8000","/tmp/"+target+"-partitions.bin","0x10000","/tmp/"+target+"-firmware.bin"}
   if strings.Join(args," ")!=strings.Join(want," "){t.Fatalf("unexpected arguments: %v",args)}
   delete(paths,target+"-firmware.bin")
   if _,err:=flashWriteArgs(target,paths);err==nil{t.Fatal("accepted missing staged file")}
  }
+}
+
+func TestFlashCommandsRejectUnknownTarget(t *testing.T){
+ if _,_,err:=flashCommands("esp32");err==nil{t.Fatal("accepted unsupported target")}
 }
