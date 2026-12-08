@@ -36,6 +36,14 @@ if [ "${1:-}" = "--health-check" ]; then
   printf 'ESP-IDF v%s ready\n'
   exit 0
 fi
+# Enable compiler-object reuse only when ccache is already installed.
+# This state is runner-owned, scoped by SDK release, and never read by root.
+if [ "${1:-}" = "build" ] && command -v ccache >/dev/null 2>&1; then
+  export CCACHE_DIR="$IDF_TOOLS_PATH/ccache"
+  export CCACHE_MAXSIZE=1G
+  mkdir -p "$CCACHE_DIR"
+  exec idf.py --ccache "$@"
+fi
 exec idf.py "$@"
 `,release,release,release,release,release),nil
 }
