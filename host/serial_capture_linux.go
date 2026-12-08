@@ -18,12 +18,19 @@ import (
  "encoding/base64"
 )
 
-// One explicit, bounded, receive-only session per builder. No shell, input,
-// firmware writes, or intentional reset. Opening USB serial can still reset
-// some devices. Reconnect only to the same USB serial at the original path.
+// Explicitly enabled per-attachment sessions. Rolling mode is indefinite,
+// with age and byte ceilings; never attach to an unknown USB identity.
 const serialBufferLimit=256*1024
+const serialRollingRetention=time.Hour
+const serialMaxSessions=8
+type serialEntry struct{at time.Time;size int}
 type serialCapture struct {
  mu sync.Mutex
+ ioMu sync.Mutex
+ fd int
+ rolling bool
+ entries []serialEntry
+ expired int64
  id,port,identity,baud string
  started,deadline,ended time.Time
  connected bool
@@ -34,7 +41,7 @@ type serialCapture struct {
  done chan struct{}
  once sync.Once
 }
-var serialCaptureState struct{sync.Mutex; session *serialCapture}
+var serialCaptureState struct{sync.Mutex; sessions map[string]*serialCapture}
 
 func serialBaud(value string)(uint32,error){
  switch value{case "9600":return syscall.B9600,nil;case "57600":return syscall.B57600,nil;case "115200":return syscall.B115200,nil;case "230400":return syscall.B230400,nil;case "460800":return syscall.B460800,nil;case "921600":return syscall.B921600,nil}
@@ -70,65 +77,110 @@ func openSerialMode(port,identity string,baud uint32,access int)(int,error){
  after,err:=serialUSBIdentity(port);if err!=nil||after!=identity{syscall.Close(fd);return -1,errors.New("USB serial identity changed during open")}
  return fd,nil
 }
+func (s *serialCapture) dropFirstLocked(expired bool){
+ if len(s.entries)==0{return}
+ n:=s.entries[0].size
+ if expired{s.expired+=int64(n)}else{s.dropped+=int64(n)}
+ s.log=s.log[n:];s.entries=s.entries[1:]
+ if len(s.log)==0{s.log=nil;s.entries=nil}
+}
+func (s *serialCapture) pruneLocked(now time.Time){
+ for len(s.entries)>0&&!s.entries[0].at.After(now.Add(-serialRollingRetention)){s.dropFirstLocked(true)}
+}
 func (s *serialCapture) appendLocked(data []byte,now time.Time,deviceData bool){
  if deviceData{s.received+=int64(len(data))}
+ s.pruneLocked(now)
  entry:=append([]byte("["+now.UTC().Format(time.RFC3339Nano)+"] "),data...)
  if len(entry)==0||entry[len(entry)-1]!='\n'{entry=append(entry,'\n')}
- if len(entry)>=serialBufferLimit{s.dropped+=int64(len(s.log)+len(entry)-serialBufferLimit);s.log=append(s.log[:0],entry[len(entry)-serialBufferLimit:]...);return}
- if excess:=len(s.log)+len(entry)-serialBufferLimit;excess>0{s.dropped+=int64(excess);copy(s.log,s.log[excess:]);s.log=s.log[:len(s.log)-excess]}
- s.log=append(s.log,entry...)
+ if len(entry)>serialBufferLimit{s.dropped+=int64(len(entry)-serialBufferLimit);entry=entry[len(entry)-serialBufferLimit:]}
+ for len(s.log)+len(entry)>serialBufferLimit&&len(s.entries)>0{s.dropFirstLocked(false)}
+ s.log=append(s.log,entry...);s.entries=append(s.entries,serialEntry{now,len(entry)})
 }
 func (s *serialCapture) event(message string){
  s.mu.Lock();defer s.mu.Unlock();s.appendLocked([]byte("[capture] "+message),time.Now(),false)
 }
-func (s *serialCapture) run(fd int,baud uint32){
- defer func(){if fd>=0{syscall.Close(fd)};s.mu.Lock();s.connected=false;s.ended=time.Now();s.appendLocked([]byte("[capture] session ended"),s.ended,false);s.mu.Unlock();close(s.done)}()
- s.event("receive-only serial opened")
+func (s *serialCapture) closeLocked(){
+ if s.fd>=0{syscall.Close(s.fd);s.fd=-1}
+ s.mu.Lock();s.connected=false;s.mu.Unlock()
+}
+func (s *serialCapture) run(baud uint32){
+ defer func(){s.ioMu.Lock();s.closeLocked();s.ioMu.Unlock();s.mu.Lock();s.ended=time.Now();s.appendLocked([]byte("[capture] session ended"),s.ended,false);s.mu.Unlock();close(s.done)}()
+ s.event("serial session opened")
  buf:=make([]byte,4096);nextCheck:=time.Now().Add(time.Second);nextRetry:=time.Time{}
- for time.Now().Before(s.deadline){
+ access:=syscall.O_RDONLY;if s.rolling{access=syscall.O_RDWR}
+ for s.rolling||time.Now().Before(s.deadline){
   select{case <-s.stop:return;default:}
   now:=time.Now()
-  if fd>=0&&now.After(nextCheck){
+  // A gesture or exclusive tool owns the descriptor while this lock is held.
+  s.ioMu.Lock()
+  if s.fd>=0&&now.After(nextCheck){
    nextCheck=now.Add(time.Second)
-   if identity,err:=serialUSBIdentity(s.port);err!=nil||identity!=s.identity{syscall.Close(fd);fd=-1;s.mu.Lock();s.connected=false;s.mu.Unlock();s.event("USB disconnected or identity changed")}
+   if identity,err:=serialUSBIdentity(s.port);err!=nil||identity!=s.identity{s.closeLocked();s.event("USB disconnected or identity changed")}
   }
-  if fd<0{
-   if now.After(nextRetry){nextRetry=now.Add(time.Second);if opened,err:=openSerialReceive(s.port,s.identity,baud);err==nil{fd=opened;s.mu.Lock();s.connected=true;s.reconnects++;s.mu.Unlock();s.event("same USB device reconnected");nextCheck=now.Add(time.Second)}}
+  if s.fd<0{
+   if now.After(nextRetry){nextRetry=now.Add(time.Second);if opened,err:=openSerialMode(s.port,s.identity,baud,access);err==nil{s.fd=opened;s.mu.Lock();s.connected=true;s.reconnects++;s.mu.Unlock();s.event("same USB device reconnected");nextCheck=now.Add(time.Second)}}
   }else{
-   n,err:=syscall.Read(fd,buf)
+   n,err:=syscall.Read(s.fd,buf)
    if n>0{s.mu.Lock();s.appendLocked(buf[:n],time.Now(),true);s.mu.Unlock()}
-   if err!=nil&&err!=syscall.EAGAIN&&err!=syscall.EWOULDBLOCK&&err!=syscall.EINTR{syscall.Close(fd);fd=-1;s.mu.Lock();s.connected=false;s.mu.Unlock();s.event("serial read interrupted; attempting same-device reconnect")}
-   if n>0{continue}
+   if err!=nil&&err!=syscall.EAGAIN&&err!=syscall.EWOULDBLOCK&&err!=syscall.EINTR{s.closeLocked();s.event("serial read interrupted; attempting same-device reconnect")}
   }
-  select{case <-s.stop:return;case <-time.After(20*time.Millisecond):}
+  s.ioMu.Unlock()
+  s.mu.Lock();s.pruneLocked(time.Now());s.mu.Unlock()
+  select{case <-s.stop:return;case <-time.After(10*time.Millisecond):}
  }
 }
-func serialCaptureBusy(port string)bool{
+func activeSerialAtPort(port string)*serialCapture{
  serialCaptureState.Lock();defer serialCaptureState.Unlock()
- s:=serialCaptureState.session;if s==nil||s.port!=port{return false}
- select{case <-s.done:return false;default:return true}
+ s:=serialCaptureState.sessions[port];if s==nil{return nil}
+ select{case <-s.done:return nil;default:return s}
+}
+func serialCaptureBusy(port string)bool{return activeSerialAtPort(port)!=nil}
+// Suspend only the matching enrolled port, and retain its existing history.
+// Fabric execution serializes device operations; no concurrent job can claim it.
+func suspendSerialForTool(port string)(func(),error){
+ s:=activeSerialAtPort(port);if s==nil{return func(){},nil}
+ s.ioMu.Lock()
+ s.closeLocked();s.event("serial suspended for exclusive device tool")
+ return func(){s.event("exclusive device tool released; reconnect pending");s.ioMu.Unlock()},nil
 }
 func startSerialCapture(jobID,port,baudValue,durationValue string)(string,error){
  if !smokeJobPattern.MatchString(jobID){return "",errors.New("invalid capture identity")}
  baud,err:=serialBaud(baudValue);if err!=nil{return "",err}
- seconds,err:=strconv.Atoi(durationValue);if err!=nil||seconds<10||seconds>1800{return "",errors.New("capture duration must be 10–1800 seconds")}
+ rolling:=durationValue=="rolling"
+ seconds,err:=strconv.Atoi(durationValue);if !rolling&&(err!=nil||seconds<10||seconds>1800){return "",errors.New("capture duration must be 10–1800 seconds or rolling")}
  serialCaptureState.Lock();defer serialCaptureState.Unlock()
- if old:=serialCaptureState.session;old!=nil{select{case <-old.done:default:return "",errors.New("serial capture already active; stop it before starting another")}}
+ if serialCaptureState.sessions==nil{serialCaptureState.sessions=make(map[string]*serialCapture)}
+ if old:=serialCaptureState.sessions[port];old!=nil{select{case <-old.done:default:return "",errors.New("serial capture already active on this port")}}
+ if len(serialCaptureState.sessions)>=serialMaxSessions&&serialCaptureState.sessions[port]==nil{return "",errors.New("builder serial session limit reached")}
  identity,err:=serialUSBIdentity(port);if err!=nil{return "",err}
- fd,err:=openSerialReceive(port,identity,baud);if err!=nil{return "",err}
- now:=time.Now();s:=&serialCapture{id:jobID,port:port,identity:identity,baud:baudValue,started:now,deadline:now.Add(time.Duration(seconds)*time.Second),connected:true,log:make([]byte,0,serialBufferLimit),stop:make(chan struct{}),done:make(chan struct{})}
- serialCaptureState.session=s;go s.run(fd,baud)
- return fmt.Sprintf("Serial capture %s armed on %s at %s baud for %d seconds (receive-only; rolling 256 KiB)",jobID,port,baudValue,seconds),nil
+ access:=syscall.O_RDONLY;if rolling{access=syscall.O_RDWR}
+ fd,err:=openSerialMode(port,identity,baud,access);if err!=nil{return "",err}
+ now:=time.Now();deadline:=time.Time{};if !rolling{deadline=now.Add(time.Duration(seconds)*time.Second)}
+ s:=&serialCapture{id:jobID,port:port,identity:identity,baud:baudValue,started:now,deadline:deadline,connected:true,rolling:rolling,fd:fd,stop:make(chan struct{}),done:make(chan struct{})}
+ serialCaptureState.sessions[port]=s;go s.run(baud)
+ return fmt.Sprintf("Serial capture %s armed on %s at %s baud; mode=%s, retention up to 60 minutes / 256 KiB",jobID,port,baudValue,durationValue),nil
 }
 func getSerialCapture(id string)(*serialCapture,error){
  serialCaptureState.Lock();defer serialCaptureState.Unlock()
- s:=serialCaptureState.session;if s==nil||s.id!=id{return nil,errors.New("serial capture not found on this builder")};return s,nil
+ for _,s:=range serialCaptureState.sessions{if s.id==id{return s,nil}}
+ return nil,errors.New("serial capture not found on this builder")
+}
+func listSerialCaptures(c config,jobID string)(string,error){
+ serialCaptureState.Lock();defer serialCaptureState.Unlock()
+ rows:=[]map[string]any{}
+ for _,s:=range serialCaptureState.sessions{
+  s.mu.Lock();s.pruneLocked(time.Now());rows=append(rows,map[string]any{"capture_id":s.id,"port":s.port,"baud":s.baud,"rolling":s.rolling,"active":s.ended.IsZero(),"connected":s.connected,"retained_bytes":len(s.log),"started_at":s.started});s.mu.Unlock()
+ }
+ payload,err:=json.Marshal(rows);if err!=nil{return "",err}
+ if err=uploadFabricAsset(c,jobID,"serial-sessions.json","application/json",payload);err!=nil{return "",err}
+ return fmt.Sprintf("%d serial sessions",len(rows)),nil
 }
 func readSerialCapture(c config,jobID,id string)(string,error){
  s,err:=getSerialCapture(id);if err!=nil{return "",err}
  s.mu.Lock()
+ s.pruneLocked(time.Now())
  raw:=append([]byte(nil),s.log...)
- report:=map[string]any{"capture_id":s.id,"port":s.port,"baud":s.baud,"started_at":s.started,"deadline":s.deadline,"ended_at":s.ended,"active":s.ended.IsZero(),"connected":s.connected,"device_bytes_received":s.received,"rolling_bytes_discarded":s.dropped,"reconnects":s.reconnects,"log":strings.ToValidUTF8(string(raw),"\uFFFD")}
+ report:=map[string]any{"capture_id":s.id,"port":s.port,"baud":s.baud,"started_at":s.started,"deadline":s.deadline,"ended_at":s.ended,"active":s.ended.IsZero(),"connected":s.connected,"device_bytes_received":s.received,"rolling_bytes_discarded":s.dropped,"expired_bytes":s.expired,"rolling":s.rolling,"retention_seconds":3600,"byte_limit":serialBufferLimit,"reconnects":s.reconnects,"log":strings.ToValidUTF8(string(raw),"\uFFFD")}
  received:=s.received;s.mu.Unlock()
  if !utf8.Valid(raw){report["raw_log_base64"]=base64.StdEncoding.EncodeToString(raw)}
  payload,err:=json.MarshalIndent(report,"","  ");if err!=nil{return "",err}

@@ -5,12 +5,20 @@ import("crypto/rand";"encoding/hex";"encoding/json";"errors";"fmt";"strings";"sy
 func executeSyntheticTouch(c config,jobID,port,baudValue,x0,y0,x1,y1,duration string)(string,error){
  command,err:=touchCommand(x0,y0,x1,y1,duration);if err!=nil{return "",err}
  baud,err:=serialBaud(baudValue);if err!=nil{return "",err}
- // Fabric jobs are serialized; the independent receive-only session owns its port.
- if serialCaptureBusy(port){return "",errors.New("serial capture owns this port; stop capture before interaction")}
  identity,err:=serialUSBIdentity(port);if err!=nil{return "",err}
- fd,err:=openSerialMode(port,identity,baud,syscall.O_RDWR);if err!=nil{return "",err};defer syscall.Close(fd)
+ fd:=-1
+ session:=activeSerialAtPort(port)
+ if session!=nil{
+  if !session.rolling||session.baud!=baudValue||session.identity!=identity{return "",errors.New("matching rolling serial session required for shared interaction")}
+  session.ioMu.Lock();defer session.ioMu.Unlock()
+  fd=session.fd;if fd<0{return "",errors.New("rolling serial session disconnected")}
+ }else{
+  fd,err=openSerialMode(port,identity,baud,syscall.O_RDWR);if err!=nil{return "",err};defer syscall.Close(fd)
+ }
+ if session!=nil{session.event("synthetic input transaction started");defer session.event("synthetic input transaction ended")}
  var nonceBytes [16]byte;if _,err=rand.Read(nonceBytes[:]);err!=nil{return "",err};nonce:=hex.EncodeToString(nonceBytes[:])
  write:=func(value string)error{
+  if session!=nil{session.event("TX "+strings.TrimSpace(value))}
   n,e:=syscall.Write(fd,[]byte(value));if e!=nil||n!=len(value){return errors.New("serial write incomplete; do not automatically retry")};return nil
  }
  // Preserve unconsumed lines across handshake and gesture acknowledgments.
@@ -18,7 +26,7 @@ func executeSyntheticTouch(c config,jobID,port,baudValue,x0,y0,x1,y1,duration st
  await:=func(deadline time.Time,predicate func(string)bool)(bool,error){
   for time.Now().Before(deadline){
    for{idx:=strings.IndexByte(pending,'\n');if idx<0{break};line:=pending[:idx+1];pending=pending[idx+1:];if predicate(line){return true,nil};if strings.HasPrefix(line,"MC1 BUSY")||strings.HasPrefix(line,"MC1 INVALID"){return false,errors.New("instrumentation rejected command")}}
-   n,e:=syscall.Read(fd,buf);if n>0{pending+=string(buf[:n]);if len(pending)>4096{pending=""}}
+   n,e:=syscall.Read(fd,buf);if n>0{if session!=nil{session.mu.Lock();session.appendLocked(buf[:n],time.Now(),true);session.mu.Unlock()};pending+=string(buf[:n]);if len(pending)>4096{pending=""}}
    if e!=nil&&e!=syscall.EAGAIN&&e!=syscall.EWOULDBLOCK&&e!=syscall.EINTR{return false,e}
    if n<=0{time.Sleep(10*time.Millisecond)}
   };return false,nil
