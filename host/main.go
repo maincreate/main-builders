@@ -23,7 +23,7 @@ import (
  "time"
 )
 
-const version="0.9.1"
+const version="0.9.2"
 var toolkitInstallChanged=make(chan struct{},1)
 var nativeFabricCapabilities=[]string{"device.input.touch","device.serial.capture.start","device.serial.capture.rolling.start","device.serial.capture.list","device.serial.capture.read","device.serial.capture.stop","host.snapshot","host.power.get","host.power.set","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.live_sample","camera.record.arm","camera.record.read","camera.record.stop","camera.settings.get","camera.settings.set","sdk.camera.install"}
 var dataDir=getenv("MAIN_HOST_DATA_DIR","/var/lib/maincreate")
@@ -420,6 +420,10 @@ func executeFabricJob(c config,job fabricJob)error{
     message,err=installCameraDependencies(job.Parameters.Backend)
    case "camera.discover":
     message,err=reportCameras(c,job.ID)
+   case "camera.settings.get":
+    message,err=remoteCameraSettings(c,job,false)
+   case "camera.settings.set":
+    message,err=remoteCameraSettings(c,job,true)
    case "camera.snapshot":
     message,err=captureCamera(c,job.ID,job.Parameters.CameraID,1,job.Parameters.PipelineMode)
    case "camera.record.arm":
