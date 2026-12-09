@@ -57,6 +57,14 @@ func rebootRunnerUnit()(string,error){
  state,e:=rebootSystemctl("show","--property=ActiveState","--value",unit);if e!=nil{return "",e}
  switch state{case "active":return unit,nil;case "inactive":return "",nil;default:return "",fmt.Errorf("Managed runner is not stable: %s",state)}
 }
+func thawRebootRunner(unit string)error{
+ if unit==""{return nil}
+ state,e:=rebootSystemctl("show","--property=FreezerState","--value",unit);if e!=nil{return e}
+ // Older systemd versions may expose no freezer state. Freeze could not have
+ // succeeded on those systems. No thaw is necessary for an unfrozen unit.
+ if state==""||state=="running"{return nil}
+ _,e=rebootSystemctl("thaw",unit);return e
+}
 func rebootWorkerActive()(bool,error){
  entries,e:=os.ReadDir("/proc");if e!=nil{return false,e}
  for _,entry:=range entries{
@@ -67,12 +75,12 @@ func rebootWorkerActive()(bool,error){
  }
  return false,nil
 }
-func reportReboot(c config,id string,ok bool,message string)error{
+func reportReboot(c config,id string,ok bool,message string,proof ...string)error{
  status:="failed";if ok{status="completed"}
- return post(c.Controller,"/api/agent/jobs/complete",c.Token,map[string]any{
-  "id":c.ID,"job_id":id,"success":ok,"logs":message,
-  "steps":[]map[string]string{{"capability":"host.reboot","status":status}},
- },nil)
+ payload:=map[string]any{"id":c.ID,"job_id":id,"success":ok,"logs":message,
+  "steps":[]map[string]string{{"capability":"host.reboot","status":status}}}
+ if ok&&len(proof)==2{payload["reboot_proof"]=map[string]string{"before":proof[0],"after":proof[1]}}
+ return post(c.Controller,"/api/agent/jobs/complete",c.Token,payload,nil)
 }
 func rebootOutcome(before,after string)(bool,string){
  if !rebootBootPattern.MatchString(before)||!rebootBootPattern.MatchString(after){return false,"Invalid boot identity; reboot not verified"}
@@ -87,9 +95,9 @@ func recoverPendingReboot(c config)(bool,error){
  after,e:=currentBootID();if e!=nil{return true,e}
  ok,message:=rebootOutcome(m.BootID,after)
  if !ok&&m.RunnerUnit!=""{
-  if _,e=rebootSystemctl("thaw",m.RunnerUnit);e!=nil{return true,e}
+  if e=thawRebootRunner(m.RunnerUnit);e!=nil{return true,e}
  }
- if e=reportReboot(c,m.JobID,ok,message);e!=nil{return true,e}
+ if e=reportReboot(c,m.JobID,ok,message,m.BootID,after);e!=nil{return true,e}
  return false,os.Remove(rebootMarkerPath())
 }
 func executeRebootJob(c config,job fabricJob)error{
@@ -107,7 +115,7 @@ func executeRebootJob(c config,job fabricJob)error{
  // Freeze the idle runner before rechecking worker activity. This closes
  // the local scheduling window without cancelling an active build.
  finishFailure:=func(cause error)error{
-  if unit!=""{if _,err:=rebootSystemctl("thaw",unit);err!=nil{return fmt.Errorf("%v; thaw pending: %w",cause,err)}}
+  if err:=thawRebootRunner(unit);err!=nil{return fmt.Errorf("%v; thaw pending: %w",cause,err)}
   if err:=fail(cause);err!=nil{return err};return os.Remove(rebootMarkerPath())
  }
  if unit!=""{
