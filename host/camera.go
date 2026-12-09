@@ -108,6 +108,14 @@ func cameraCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
  return cmd
 }
 
+// Keep SDK diagnostics bounded; stdout remains reserved for structured results.
+func cameraProcessError(ctx context.Context, operation string, err error, diagnostic *captureLogTail) error {
+ if err==nil{return nil}
+ if ctx.Err()!=nil{err=fmt.Errorf("%w: %v",ctx.Err(),err)}
+ if tail:=diagnostic.text();tail!=""{return fmt.Errorf("%s: %w; camera SDK: %s",operation,err,tail)}
+ return fmt.Errorf("%s: %w",operation,err)
+}
+
 // Only V4L2 capture nodes with the video4linux USB driver are advertised.
 // A webcam can expose several nodes; capture failures are reported explicitly.
 func discoverCameras() ([]cameraInfo,error) {
@@ -125,8 +133,10 @@ func discoverCameras() ([]cameraInfo,error) {
  if _,err:=os.Stat(cameraPython);err==nil {
   ctx,cancel:=context.WithTimeout(context.Background(),15*time.Second)
   defer cancel()
-  data,err:=cameraCommand(ctx,cameraPython,"-I","-c",depthaiCameraScript,"discover").Output()
-  if err!=nil{return result,fmt.Errorf("DepthAI discovery failed: %w",err)}
+  cmd:=cameraCommand(ctx,cameraPython,"-I","-c",depthaiCameraScript,"discover")
+  var diagnostic captureLogTail;cmd.Stderr=&diagnostic
+  data,err:=cmd.Output()
+  if err!=nil{return result,cameraProcessError(ctx,"DepthAI discovery failed",err,&diagnostic)}
   var cameras []cameraInfo
   data,err=cameraResult(data);if err!=nil{return result,err};if err=json.Unmarshal(data,&cameras);err!=nil{return result,err}
   for _,c:=range cameras{if validCameraID(c.ID)&&c.Backend=="depthai"{result=append(result,c)}}
@@ -160,15 +170,18 @@ func captureCamera(c config,jobID,id string,count int, requestedMode ...string)(
  go func(){defer close(framesDone);ticker:=time.NewTicker(200*time.Millisecond);defer ticker.Stop();for{select{case <-stopFrames:return;case <-ticker.C:for i:=count-1;i>=0;i--{b,e:=os.ReadFile(filepath.Join(dir,fmt.Sprintf("frame-%02d.jpg",i)));if e==nil&&len(b)>4&&len(b)<4*1024*1024&&b[0]==255&&b[1]==216&&b[len(b)-2]==255&&b[len(b)-1]==217{cameraView.Lock();if cameraView.generation!=uint64(i+1){cameraView.frame=b;cameraView.frameAt=time.Now();cameraView.generation=uint64(i+1)};cameraView.Unlock();break}}}}}()
  defer func(){close(stopFrames);<-framesDone}()
  var metadata []byte
+ var diagnostic captureLogTail
  if strings.HasPrefix(id,"depthai:"){
   saved,e:=readCameraSettings(id);if e!=nil{return "",e};if selectedMode!=""{saved.PipelineMode=selectedMode};raw,e:=json.Marshal(saved);if e!=nil{return "",e};settings:=string(raw)
-  metadata,err=cameraCommand(ctx,cameraPython,"-I","-c",depthaiCameraScript,"capture",strings.TrimPrefix(id,"depthai:"),dir,fmt.Sprint(count),settings).Output()
+  cmd:=cameraCommand(ctx,cameraPython,"-I","-c",depthaiCameraScript,"capture",strings.TrimPrefix(id,"depthai:"),dir,fmt.Sprint(count),settings);cmd.Stderr=&diagnostic
+  metadata,err=cmd.Output()
  }else{
   node:="/dev/"+strings.TrimPrefix(id,"uvc:")
   // The output path is private and fixed; input is a discovered local UVC node.
-  err=cameraCommand(ctx,cameraFFmpeg,"-nostdin","-hide_banner","-loglevel","error","-f","v4l2","-i",node,"-vf","fps=1,scale=1280:720:force_original_aspect_ratio=decrease","-frames:v",fmt.Sprint(count),"-start_number","0","-q:v","3",filepath.Join(dir,"frame-%02d.jpg")).Run()
+  cmd:=cameraCommand(ctx,cameraFFmpeg,"-nostdin","-hide_banner","-loglevel","error","-f","v4l2","-i",node,"-vf","fps=1,scale=1280:720:force_original_aspect_ratio=decrease","-frames:v",fmt.Sprint(count),"-start_number","0","-q:v","3",filepath.Join(dir,"frame-%02d.jpg"));cmd.Stderr=&diagnostic
+  err=cmd.Run()
  }
- if err!=nil{return "",fmt.Errorf("camera capture failed: %w",err)}
+ if err!=nil{return "",cameraProcessError(ctx,"camera capture failed ("+strings.SplitN(id,":",2)[0]+", mode "+selectedMode+")",err,&diagnostic)}
  for i:=0;i<count;i++{
   name:=fmt.Sprintf("frame-%02d.jpg",i)
   path:=filepath.Join(dir,name)
