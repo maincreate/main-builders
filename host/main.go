@@ -420,6 +420,10 @@ func executeFabricJob(c config,job fabricJob)error{
     message,err=installCameraDependencies(job.Parameters.Backend)
    case "camera.discover":
     message,err=reportCameras(c,job.ID)
+   case "camera.settings.get":
+    message,err=remoteCameraSettings(c,job,false)
+   case "camera.settings.set":
+    message,err=remoteCameraSettings(c,job,true)
    case "camera.snapshot":
     message,err=captureCamera(c,job.ID,job.Parameters.CameraID,1,job.Parameters.PipelineMode)
    case "camera.record.arm":
