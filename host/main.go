@@ -23,9 +23,9 @@ import (
  "time"
 )
 
-const version="0.9.2"
+const version="0.9.3"
 var toolkitInstallChanged=make(chan struct{},1)
-var nativeFabricCapabilities=[]string{"device.input.touch","device.serial.capture.start","device.serial.capture.rolling.start","device.serial.capture.list","device.serial.capture.read","device.serial.capture.stop","host.snapshot","host.power.get","host.power.set","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.live_sample","camera.record.arm","camera.record.read","camera.record.stop","camera.settings.get","camera.settings.set","sdk.camera.install"}
+var nativeFabricCapabilities=[]string{"device.input.touch","device.serial.capture.start","device.serial.capture.rolling.start","device.serial.capture.list","device.serial.capture.read","device.serial.capture.stop","host.snapshot","host.reboot","host.power.get","host.power.set","sdk.arduino_cli.install","sdk.esp_idf.install","firmware.esp_idf.smoke_build","firmware.esp_idf.probe","firmware.esp_idf.backup","firmware.esp_idf.security_preflight","firmware.esp_idf.flash","camera.discover","camera.snapshot","camera.observe","camera.live_sample","camera.record.arm","camera.record.read","camera.record.stop","camera.settings.get","camera.settings.set","sdk.camera.install"}
 var dataDir=getenv("MAIN_HOST_DATA_DIR","/var/lib/maincreate")
 var configPath=filepath.Join(dataDir,"host.json")
 var httpClient=&http.Client{Timeout:35*time.Second}
@@ -161,19 +161,20 @@ func run()error{
    }
    lastDevices=time.Now()
   }
-  if len(storageBusy)>0{continue}
-  if len(fabricBusy)==0&&!toolkitHealthRunning{
+  if len(storageBusy)>0||len(fabricBusy)>0{continue}
+  if pending,err:=recoverPendingReboot(c);pending||err!=nil{if err!=nil{log.Printf("Reboot recovery: %v",err)};continue}
+  if pendingToolkitRefresh!=nil||toolkitHealthRunning{continue}
+  var out struct{Action *action `json:"action"`}
+  if e=post(c.Controller,"/api/agent/actions/claim",c.Token,map[string]string{"id":c.ID},&out);e!=nil{log.Printf("action polling: %v",e);continue}
+  if out.Action==nil{
    fabricBusy<-struct{}{}
    go func(host config){
     defer func(){<-fabricBusy}()
     if err:=pollFabric(host);err!=nil{log.Printf("fabric job polling: %v",err)}
     select{case <-toolkitInstallChanged:select{case toolkitDirty<-struct{}{}:default:};default:}
    }(c)
+   continue
   }
-  if pendingToolkitRefresh!=nil||toolkitHealthRunning{continue}
-  var out struct{Action *action `json:"action"`}
-  if e=post(c.Controller,"/api/agent/actions/claim",c.Token,map[string]string{"id":c.ID},&out);e!=nil{log.Printf("action polling: %v",e);continue}
-  if out.Action==nil{continue}
   a:=out.Action
   if a.Type=="toolkit.refresh"{
    expires,err:=time.Parse(time.RFC3339,a.ExpiresAt)
@@ -395,6 +396,7 @@ func uploadFabricAsset(c config,jobID,name,mime string,payload []byte)error{
 }
 func executeFabricJob(c config,job fabricJob)error{
  if job.ID==""||len(job.Steps)==0||len(job.Steps)>8{return errors.New("invalid claimed Fabric job")}
+ if len(job.Steps)==1&&job.Steps[0].Capability=="host.reboot"{return executeRebootJob(c,job)}
  statuses:=make([]map[string]string,0,len(job.Steps));failed:=false
  finishDashboard:=dashJobStart(job);defer func(){finishDashboard(!failed)}()
  logLines:=[]string{}
