@@ -27,6 +27,7 @@ type diagnosticMetadata struct {
  Port string `json:"port,omitempty"`
  Baud string `json:"baud,omitempty"`
  CameraID string `json:"camera_id,omitempty"`
+ CameraWarning string `json:"camera_warning,omitempty"`
  FPS int `json:"fps,omitempty"`
  Start time.Time `json:"started_at"`
  Deadline time.Time `json:"deadline"`

@@ -106,10 +106,11 @@ func packageDiagnosticEvidence(dir string,meta diagnosticMetadata,frames []diagn
  return nil
 }
 func startDiagnosticSession(id,port,baud,cameraID,fpsText,duration string)(string,error){
- if !smokeJobPattern.MatchString(id)||(port==""&&cameraID==""){return "",errors.New("select at least one valid capture source")}
+ if !smokeJobPattern.MatchString(id){return "",errors.New("invalid diagnostic session ID")}
  seconds,e:=strconv.Atoi(duration);if e!=nil||seconds<10||seconds>1800{return "",errors.New("diagnostic duration must be 10–1800 seconds")}
- fps:=0
- if cameraID!=""{fps,e=strconv.Atoi(fpsText);if e!=nil||fps<1||fps>30||!validCameraID(cameraID){return "",errors.New("invalid camera or frame rate")}}
+ fps:=15
+ if cameraID!=""&&!validCameraID(cameraID){return "",errors.New("invalid camera ID")}
+ if fpsText!=""{fps,e=strconv.Atoi(fpsText);if e!=nil||fps<1||fps>30{return "",errors.New("invalid camera frame rate")}}
  if port!=""{if _,e=serialBaud(baud);e!=nil{return "",e};if _,e=serialUSBIdentity(port);e!=nil{return "",e}}
  diagnostics.Lock()
  if diagnostics.starting{diagnostics.Unlock();return "",errors.New("another diagnostic session is starting")}
@@ -125,20 +126,15 @@ func startDiagnosticSession(id,port,baud,cameraID,fpsText,duration string)(strin
    serialID=existing.id
   }else{serialID=id;owns=true}
  }
+ cameraID,cameraWarning:=resolveDiagnosticCamera(cameraID)
  if cameraID!=""{
-  if _,e=os.Stat(cameraFFmpeg);e!=nil{return "",errors.New("FFmpeg not installed; install camera dependencies")}
-  cameraView.Lock();mode,activeID:=cameraView.mode,cameraView.id;cameraView.Unlock()
-  if mode==""{if e=startCameraPreview(cameraID,"live");e!=nil{return "",e}}
-  if mode!=""&&(mode!="preview"||activeID!=cameraID){return "",errors.New("camera busy")}
-  ready:=false
-  for deadline:=time.Now().Add(75*time.Second);time.Now().Before(deadline);{
-   cameraView.Lock();ready=cameraView.mode=="preview"&&cameraView.id==cameraID&&cameraView.livePreview&&!cameraView.stopRequested&&len(cameraView.frame)>4&&time.Since(cameraView.frameAt)<2*time.Second;cameraView.Unlock()
-   if ready{break};time.Sleep(50*time.Millisecond)
+  if e=prepareDiagnosticCamera(cameraID,port!="");e!=nil{
+   cameraWarning="camera unavailable: "+e.Error();cameraID=""
   }
-  if !ready{return "",errors.New("camera not delivering fresh frames")}
  }
+ if cameraID==""{fps=0;if port==""{return "",errors.New("no evidence source available: "+cameraWarning)}}
  now:=time.Now()
- meta:=diagnosticMetadata{ID:id,Port:port,Baud:baud,CameraID:cameraID,FPS:fps,Start:now,Deadline:now.Add(time.Duration(seconds)*time.Second)}
+ meta:=diagnosticMetadata{ID:id,Port:port,Baud:baud,CameraID:cameraID,CameraWarning:cameraWarning,FPS:fps,Start:now,Deadline:now.Add(time.Duration(seconds)*time.Second)}
  if e=reserveDiagnosticSession();e!=nil{return "",e}
  evidence,e:=newDiagnosticEvidence(diagnosticRoot(),meta);if e!=nil{return "",e}
  s:=&diagnosticSession{evidence:evidence,serialID:serialID,ownsSerial:owns,queue:make(chan diagnosticSample,256),done:make(chan struct{}),armed:make(chan struct{})}
@@ -150,7 +146,8 @@ func startDiagnosticSession(id,port,baud,cameraID,fpsText,duration string)(strin
  close(s.armed)
  if cameraID!=""{go s.recoverCamera()}
  time.AfterFunc(time.Until(meta.Deadline),func(){s.stop("duration_elapsed",meta.Deadline)})
- return "Diagnostic session "+id+" recording; local evidence will be packaged automatically on stop",nil
+ msg:="Diagnostic session "+id+" recording; local evidence will be packaged automatically on stop"
+ if cameraWarning!=""{msg+="; "+cameraWarning};return msg,nil
 }
 // If the underlying camera acquisition exhausts its own retries, keep the
 // diagnostic window alive and attempt a fresh acquisition of the same camera.
