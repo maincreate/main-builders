@@ -250,6 +250,12 @@ func listSerialCaptures(c config,jobID string)(string,error){
  if err=uploadFabricAsset(c,jobID,"serial-sessions.json","application/json",payload);err!=nil{return "",err}
  return fmt.Sprintf("%d serial sessions",len(rows)),nil
 }
+// Keep the original structured capture intact; provide a companion text log
+// suitable for support tickets. NUL bytes are rendered explicitly rather than
+// silently removed (reset/baud transitions may contain binary data).
+func serialSupportLog(raw []byte) []byte {
+ return []byte(strings.ReplaceAll(strings.ToValidUTF8(string(raw),"\uFFFD"),"\x00","\\x00"))
+}
 func readSerialCapture(c config,jobID,id string)(string,error){
  s,err:=getSerialCapture(id);if err!=nil{return "",err}
  s.mu.Lock()
@@ -260,6 +266,7 @@ func readSerialCapture(c config,jobID,id string)(string,error){
  if !utf8.Valid(raw){report["raw_log_base64"]=base64.StdEncoding.EncodeToString(raw)}
  payload,err:=json.MarshalIndent(report,"","  ");if err!=nil{return "",err}
  if err=uploadFabricAsset(c,jobID,"serial-capture.json","application/json",payload);err!=nil{return "",err}
+ if len(raw)>0{if err=uploadFabricAsset(c,jobID,"serial-capture.log","text/plain",serialSupportLog(raw));err!=nil{return "",err}}
  return fmt.Sprintf("Serial capture %s: %d device bytes received; %d retained log bytes",id,received,len(raw)),nil
 }
 func stopSerialCapture(id string)(string,error){
