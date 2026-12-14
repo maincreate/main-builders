@@ -15,6 +15,7 @@ import (
  "path/filepath"
  "strings"
  "sync"
+ "syscall"
  "time"
 )
 
@@ -47,6 +48,11 @@ type diagnosticEvidence struct {
  serial, timeline *os.File
  closed bool
 }
+func diagnosticCheckSpace(root string,required uint64)error{
+ var st syscall.Statfs_t
+ if e:=syscall.Statfs(root,&st);e!=nil{return e}
+ if st.Bavail*uint64(st.Bsize)<required{return errors.New("insufficient free space for diagnostic evidence")};return nil
+}
 func diagnosticRoot() string {return filepath.Join(dataDir,"diagnostics")}
 func atomicDiagnosticJSON(path string,v any)error{
  f,e:=os.CreateTemp(filepath.Dir(path),".metadata-");if e!=nil{return e}
@@ -59,7 +65,7 @@ func atomicDiagnosticJSON(path string,v any)error{
 func newDiagnosticEvidence(root string,meta diagnosticMetadata)(*diagnosticEvidence,error){
  if !smokeJobPattern.MatchString(meta.ID)||meta.Start.IsZero()||!meta.Deadline.After(meta.Start){return nil,errors.New("invalid diagnostic session")}
  if e:=os.MkdirAll(root,0700);e!=nil{return nil,e}
- if e:=diagnosticCheckSpace(root,diagnosticReserveBytes);e!=nil{return nil,e}
+ if e:=diagnosticCheckSpace(root,diagnosticReserveBytes+uint64(diagnosticEvidenceLimit)*2);e!=nil{return nil,e}
  dir:=filepath.Join(root,meta.ID)
  if e:=os.Mkdir(dir,0700);e!=nil{return nil,e}
  d:=&diagnosticEvidence{dir:dir,meta:meta}
@@ -94,8 +100,9 @@ func (d *diagnosticEvidence) appendFrame(at time.Time,jpeg []byte)error{
  if e:=os.WriteFile(filepath.Join(d.dir,name),jpeg,0600);e!=nil{return e}
  fr:=diagnosticFrame{name,at.UTC()}
  // Append a durable timestamp record per frame, not a synthesized frame clock.
+ d.meta.Bytes+=int64(len(jpeg))
  if e:=d.addEventLocked(at,"camera_frame",name);e!=nil{return e}
- d.frames=append(d.frames,fr);d.meta.Frames=len(d.frames);d.meta.Bytes+=int64(len(jpeg))
+ d.frames=append(d.frames,fr);d.meta.Frames=len(d.frames)
  return nil
 }
 func (d *diagnosticEvidence) finish(at time.Time,reason string)error{
