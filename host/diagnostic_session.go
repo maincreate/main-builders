@@ -24,6 +24,7 @@ type diagnosticSession struct{
  reason string
  end time.Time
  nextFrame time.Time
+ queuedBytes int
 }
 var diagnostics struct{sync.Mutex;current *diagnosticSession;starting bool}
 
@@ -44,14 +45,15 @@ func (s *diagnosticSession) enqueue(at time.Time,kind string,data []byte){
   if s.nextFrame.IsZero()||at.Sub(s.nextFrame)>interval{s.nextFrame=at.Add(interval)}else{s.nextFrame=s.nextFrame.Add(interval)}
  }
  // The serial reader reuses its buffer. Camera JPEGs are immutable.
- if kind=="serial"{data=append([]byte(nil),data...)}
- select{case s.queue<-diagnosticSample{at,kind,data}:
+ if kind!="camera"{data=append([]byte(nil),data...)}
+ if len(data)>32*1024*1024-s.queuedBytes{s.stopping=true;s.reason="capture_queue_byte_limit";s.end=at;close(s.queue);return}
+ select{case s.queue<-diagnosticSample{at,kind,data}:s.queuedBytes+=len(data)
  default:
   s.stopping=true;s.reason="capture_queue_overrun";s.end=at;close(s.queue)
  }
 }
-func diagnosticObserveSerial(id string,at time.Time,data []byte){
- if s:=currentDiagnostic();s!=nil&&s.serialID==id{s.enqueue(at,"serial",data)}
+func diagnosticObserveSerial(id string,at time.Time,data []byte,deviceData bool){
+ if s:=currentDiagnostic();s!=nil&&s.serialID==id{kind:="serial";if !deviceData{kind="serial_event"};s.enqueue(at,kind,data)}
 }
 func diagnosticObserveCamera(id string,at time.Time,jpeg []byte){
  if s:=currentDiagnostic();s!=nil&&s.evidence.meta.CameraID==id{s.enqueue(at,"camera",jpeg)}
@@ -65,9 +67,12 @@ func (s *diagnosticSession) work(){
  defer close(s.done)
  var captureErr error
  for sample:=range s.queue{
+  s.mu.Lock();s.queuedBytes-=len(sample.data);s.mu.Unlock()
   if captureErr!=nil{continue}
   switch sample.kind{
-  case "serial":captureErr=s.evidence.appendSerial(sample.at,sample.data)
+  case "serial","serial_event":
+   captureErr=s.evidence.appendSerial(sample.at,sample.data)
+   if captureErr==nil&&sample.kind=="serial_event"{s.evidence.mu.Lock();captureErr=s.evidence.addEventLocked(sample.at,"serial_event",string(sample.data));s.evidence.mu.Unlock()}
   case "camera":captureErr=s.evidence.appendFrame(sample.at,sample.data)
   case "note":
    s.evidence.mu.Lock();captureErr=s.evidence.addEventLocked(sample.at,"observation",string(sample.data));s.evidence.mu.Unlock()
@@ -142,8 +147,20 @@ func startDiagnosticSession(id,port,baud,cameraID,fpsText,duration string)(strin
  go s.work()
  if owns{if _,e=startSerialCapture(id,port,baud,duration);e!=nil{s.mu.Lock();s.ownsSerial=false;s.mu.Unlock();s.stop("serial_start_failed",time.Now());close(s.armed);return "",e}}
  close(s.armed)
+ if cameraID!=""{go s.recoverCamera()}
  time.AfterFunc(time.Until(meta.Deadline),func(){s.stop("duration_elapsed",meta.Deadline)})
  return "Diagnostic session "+id+" recording; local evidence will be packaged automatically on stop",nil
+}
+// If the underlying camera acquisition exhausts its own retries, keep the
+// diagnostic window alive and attempt a fresh acquisition of the same camera.
+func (s *diagnosticSession) recoverCamera(){
+ ticker:=time.NewTicker(time.Second);defer ticker.Stop()
+ for{select{case <-s.done:return;case <-ticker.C:
+  s.mu.Lock();stopping:=s.stopping;s.mu.Unlock()
+  if stopping||!time.Now().Before(s.evidence.meta.Deadline){return}
+  cameraView.Lock();idle:=cameraView.mode=="";cameraView.Unlock()
+  if idle{_ = startCameraPreview(s.evidence.meta.CameraID,"live")}
+ }}
 }
 func stopDiagnosticSession(id string)(string,error){
  s:=currentDiagnostic();if s==nil||s.evidence.meta.ID!=id{return "",errors.New("active diagnostic session not found")}
