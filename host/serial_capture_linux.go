@@ -146,7 +146,7 @@ func (s *serialCapture) run(baud uint32){
  if monitorErr!=nil{s.event("kernel tty event monitor unavailable; using fast polling: "+monitorErr.Error())}else{defer syscall.Close(monitor);s.event("kernel tty event monitor active")}
  eventBuf:=make([]byte,8192)
  buf:=make([]byte,4096);nextCheck:=time.Now().Add(time.Second);nextRetry:=time.Time{}
- disconnectedAt:=time.Time{};fastSince:=time.Now();ttyAddedAt:=time.Time{}
+ disconnectedAt:=time.Time{};fastSince:=time.Now();ttyAddedAt:=time.Time{};ttyAddedPort:=""
  access:=syscall.O_RDONLY;if s.rolling{access=syscall.O_RDWR}
  for s.rolling||time.Now().Before(s.deadline){
   select{case <-s.stop:return;default:}
@@ -155,17 +155,17 @@ func (s *serialCapture) run(baud uint32){
   s.ioMu.Lock()
   now:=time.Now()
   markDisconnected:=func(why string){
-   s.closeLocked();disconnectedAt=now;fastSince=now;nextRetry=time.Time{};ttyAddedAt=time.Time{}
+   s.closeLocked();disconnectedAt=now;fastSince=now;nextRetry=time.Time{};ttyAddedAt=time.Time{};ttyAddedPort=""
    s.event(why)
   }
-  // Only events concerning the enrolled port affect its capture. A notification
-  // never authorizes attachment to another USB device.
+  // A remove affects only the current tty; any add can wake a disconnected
+  // capture, but the unique enrolled USB identity still authorizes attachment.
   drainSerialUevents(monitor,eventBuf,func(ev serialTTYEvent){
-   if ev.port!=s.port{return}
    if ev.action=="remove"{
-    if s.fd>=0{markDisconnected("USB tty removed; reconnect pending")}else{ttyAddedAt=time.Time{}}
+    if s.fd>=0&&ev.port==s.port{markDisconnected("USB tty removed; reconnect pending")}
+    if ev.port==ttyAddedPort{ttyAddedAt=time.Time{};ttyAddedPort=""}
    }else if ev.action=="add"&&s.fd<0{
-    ttyAddedAt=time.Now();fastSince=ttyAddedAt;nextRetry=time.Time{}
+    ttyAddedAt=time.Now();ttyAddedPort=ev.port;fastSince=ttyAddedAt;nextRetry=time.Time{}
    }
   })
   if s.fd>=0&&!now.Before(nextCheck){
@@ -176,14 +176,14 @@ func (s *serialCapture) run(baud uint32){
    if disconnectedAt.IsZero(){disconnectedAt=now;fastSince=now;nextRetry=time.Time{}}
    if !now.Before(nextRetry){
     nextRetry=now.Add(serialRetryInterval(now,fastSince))
-    if opened,err:=openSerialMode(s.port,s.identity,baud,access);err==nil{
+    if opened,err:=s.reconnectSerial(baud,access);err==nil{
      s.fd=opened;openedAt:=time.Now();trigger:="poll";var eventDelay *int64
-     if !ttyAddedAt.IsZero(){ms:=openedAt.Sub(ttyAddedAt).Milliseconds();eventDelay=&ms;trigger="tty_add"}
+     if !ttyAddedAt.IsZero()&&ttyAddedPort==s.port{ms:=openedAt.Sub(ttyAddedAt).Milliseconds();eventDelay=&ms;trigger="tty_add"}
      elapsed:=openedAt.Sub(disconnectedAt).Milliseconds()
      s.mu.Lock();s.connected=true;s.reconnects++;s.lastReconnectMS=elapsed;s.lastTTYAddToOpenMS=eventDelay;s.lastReconnectTrigger=trigger;s.mu.Unlock()
      s.event(fmt.Sprintf("same USB device reconnected; trigger=%s downtime_ms=%d",trigger,elapsed))
      if eventDelay!=nil{s.event(fmt.Sprintf("tty add observed to serial configured: %d ms",*eventDelay))}
-     disconnectedAt=time.Time{};ttyAddedAt=time.Time{};nextCheck=openedAt.Add(time.Second);nextRetry=time.Time{}
+     disconnectedAt=time.Time{};ttyAddedAt=time.Time{};ttyAddedPort="";nextCheck=openedAt.Add(time.Second);nextRetry=time.Time{}
     }
    }
   }
@@ -211,6 +211,7 @@ func serialCaptureBusy(port string)bool{return activeSerialAtPort(port)!=nil}
 func suspendSerialForTool(port string)(func(),error){
  s:=activeSerialAtPort(port);if s==nil{return func(){},nil}
  s.ioMu.Lock()
+ if s.port!=port{s.ioMu.Unlock();return nil,errors.New("serial port changed during tool acquisition; refresh inventory")}
  s.closeLocked();s.event("serial suspended for exclusive device tool")
  return func(){s.event("exclusive device tool released; reconnect pending");s.ioMu.Unlock()},nil
 }
