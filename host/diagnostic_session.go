@@ -19,6 +19,7 @@ type diagnosticSession struct{
  ownsSerial bool
  queue chan diagnosticSample
  done chan struct{}
+ armed chan struct{}
  stopping bool
  reason string
  end time.Time
@@ -73,10 +74,11 @@ func (s *diagnosticSession) work(){
   }
   if captureErr!=nil{s.stop("capture_error",sample.at)}
  }
+ <-s.armed
  s.mu.Lock();end,reason,owns,serialID:=s.end,s.reason,s.ownsSerial,s.serialID;s.mu.Unlock()
  if owns{_,_=stopSerialCapture(serialID)}
  if captureErr!=nil{reason+=": "+captureErr.Error()}
- if e:=s.evidence.finish(end,reason);e!=nil{reason+=": "+e.Error()}
+ if e:=s.evidence.finish(end,reason);e!=nil{s.evidence.mu.Lock();s.evidence.meta.Reason=reason+": "+e.Error();s.evidence.mu.Unlock()}
  _=packageDiagnosticEvidence(s.evidence.dir,s.evidence.meta,s.evidence.frames)
 }
 func packageDiagnosticEvidence(dir string,meta diagnosticMetadata,frames []diagnosticFrame)error{
@@ -133,12 +135,13 @@ func startDiagnosticSession(id,port,baud,cameraID,fpsText,duration string)(strin
  now:=time.Now()
  meta:=diagnosticMetadata{ID:id,Port:port,Baud:baud,CameraID:cameraID,FPS:fps,Start:now,Deadline:now.Add(time.Duration(seconds)*time.Second)}
  evidence,e:=newDiagnosticEvidence(diagnosticRoot(),meta);if e!=nil{return "",e}
- s:=&diagnosticSession{evidence:evidence,serialID:serialID,ownsSerial:owns,queue:make(chan diagnosticSample,256),done:make(chan struct{})}
+ s:=&diagnosticSession{evidence:evidence,serialID:serialID,ownsSerial:owns,queue:make(chan diagnosticSample,256),done:make(chan struct{}),armed:make(chan struct{})}
  diagnostics.Lock();diagnostics.current=s;diagnostics.Unlock()
  // Start the worker before opening serial so even the first received chunk is
  // captured. The deadline is controlled by the diagnostic session.
  go s.work()
- if owns{if _,e=startSerialCapture(id,port,baud,duration);e!=nil{s.stop("serial_start_failed",time.Now());return "",e}}
+ if owns{if _,e=startSerialCapture(id,port,baud,duration);e!=nil{s.mu.Lock();s.ownsSerial=false;s.mu.Unlock();s.stop("serial_start_failed",time.Now());close(s.armed);return "",e}}
+ close(s.armed)
  time.AfterFunc(time.Until(meta.Deadline),func(){s.stop("duration_elapsed",meta.Deadline)})
  return "Diagnostic session "+id+" recording; local evidence will be packaged automatically on stop",nil
 }
@@ -158,6 +161,7 @@ func diagnosticStatus(id string)(diagnosticMetadata,error){
  if s:=currentDiagnostic();s!=nil&&s.evidence.meta.ID==id{
   s.mu.Lock();stopping:=s.stopping;s.mu.Unlock()
   if !stopping{s.evidence.mu.Lock();meta=s.evidence.meta;s.evidence.mu.Unlock();return meta,nil}
+  select{case <-s.done:default:s.evidence.mu.Lock();meta=s.evidence.meta;s.evidence.mu.Unlock();meta.State="finalizing";return meta,nil}
  }
  raw,e:=os.ReadFile(filepath.Join(diagnosticRoot(),id,"session.json"));if e!=nil{return meta,e}
  e=json.Unmarshal(raw,&meta);return meta,e
