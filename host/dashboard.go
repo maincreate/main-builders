@@ -150,9 +150,14 @@ func dashFrame(w http.ResponseWriter,r *http.Request){
 func dashCameraControl(w http.ResponseWriter,r *http.Request){
  if r.Method!="POST"||r.Header.Get("X-MainCreate-Preview")!="1"{http.Error(w,"Method not allowed",405);return}
  action,id:=r.URL.Query().Get("action"),r.URL.Query().Get("id")
- if action=="stop"{cameraView.Lock();if cameraView.mode=="preview"&&cameraView.cancel!=nil{cameraView.stopRequested=true;if cameraView.captureConsumers==0{cameraView.cancel()}};cameraView.Unlock();dashJSON(w,map[string]bool{"ok":true});return}
+ if action=="stop"{cameraView.Lock();if cameraView.mode=="preview"&&cameraView.cancel!=nil{cameraView.stopRequested=true;cancelUnusedPreviewLocked(time.Now())};cameraView.Unlock();dashJSON(w,map[string]bool{"ok":true});return}
  if e:=startCameraPreview(id,action);e!=nil{http.Error(w,e.Error(),409);return}
  dashJSON(w,map[string]bool{"ok":true})
+}
+// Called with cameraView locked; recorder locking follows the established
+// cameraView -> recorder order used by frame publication and arm.
+func cancelUnusedPreviewLocked(now time.Time){
+ if cameraView.mode=="preview"&&cameraView.stopRequested&&cameraView.captureConsumers==0&&cameraView.cancel!=nil&&!recordingOwnsPreview(cameraView.previewSession,now){cameraView.cancel()}
 }
 func startCameraPreview(id,action string)error{
  if !validCameraID(id)||(action!="snapshot"&&action!="live"){return fmt.Errorf("Invalid camera request")}
@@ -161,10 +166,16 @@ func startCameraPreview(id,action string)error{
  if e!=nil||!found{cameraLock.Unlock();return fmt.Errorf("Camera unavailable")}
  cameraDiscoveryCache.Lock();cameraDiscoveryCache.cameras=cams;cameraDiscoveryCache.at=time.Now();cameraDiscoveryCache.Unlock()
  duration:=5*time.Minute;if action=="snapshot"{duration=45*time.Second}
- ctx,cancel:=context.WithTimeout(context.Background(),duration)
+ ctx,cancel:=context.WithCancel(context.Background())
+ expires:=time.Now().Add(duration)
  cameraView.Lock();cameraView.previewSession++;cameraView.diagnostic=cameraHostDiagnostic{};cameraView.metrics=captureStats{};cameraView.captureAttempt=0;cameraView.previewError="";cameraView.recoveryStatus="";cameraView.requestedFPS=0;cameraView.effectiveFPS=0;cameraView.mode="preview";cameraView.livePreview=action=="live";cameraView.stopRequested=false;cameraView.captureFPS=0;cameraView.fpsStart=time.Now();cameraView.fpsFrames=0;cameraView.id=id;cameraView.depth=nil;cameraView.pipelineMode="rgb";cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;cameraView.Unlock()
  go func(){
   defer cameraLock.Unlock();defer cancel()
+  // The preview timeout releases only the viewer lease. An armed recorder
+  // or an in-flight capture still owns the underlying camera acquisition.
+  go func(){ticker:=time.NewTicker(250*time.Millisecond);defer ticker.Stop();for{select{case <-ctx.Done():return;case now:=<-ticker.C:
+   cameraView.Lock();if !now.Before(expires){cameraView.stopRequested=true};cancelUnusedPreviewLocked(now);cameraView.Unlock()
+  }}}()
   defer func(){cameraDiscoveryCache.Lock();cameraDiscoveryCache.at=time.Now();cameraDiscoveryCache.Unlock()}()
   defer func(){cameraView.Lock();finishRecordingSession(cameraView.previewSession,"preview_ended");cameraView.mode="";cameraView.livePreview=false;cameraView.captureFPS=0;cameraView.cancel=nil;cameraView.depth=nil;if action=="live"{cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{}}else if len(cameraView.frame)>0{cameraView.frameExpires=time.Now().Add(5*time.Minute)};cameraView.Unlock()}()
   if e:=runPreview(ctx,id,action=="snapshot");e!=nil&&ctx.Err()==nil{log.Printf("camera preview: %v",e);cameraView.Lock();cameraView.previewError=e.Error();cameraView.Unlock()}
