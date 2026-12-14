@@ -23,10 +23,13 @@ func installCameraDependencies(backend string)(string,error){
  if backend!="depthai"&&backend!="uvc"{return "",errors.New("unsupported camera backend")}
  if os.Geteuid()!=0{return "",errors.New("camera dependency installation requires root")}
  ctx,cancel:=context.WithTimeout(context.Background(),10*time.Minute);defer cancel()
- packages:=[]string{"ffmpeg"};if backend=="depthai"{packages=[]string{"python3-venv"}}
+ cameraPackageMu.Lock();defer cameraPackageMu.Unlock()
+ if err:=ensureBuilderFFmpegLocked(ctx);err!=nil{return "",err}
+ if backend=="uvc"{return "Camera dependencies installed: uvc (FFmpeg and H.264 encoder verified)",nil}
+ packages:=[]string{"python3-venv"}
  run:=func(path string,args ...string)error{cmd:=cameraCommand(ctx,path,args...);cmd.Env=append(cmd.Env,"DEBIAN_FRONTEND=noninteractive");return cmd.Run()}
  if err:=run("/usr/bin/apt-get","update");err!=nil{return "",fmt.Errorf("apt update: %w",err)}
- if err:=run("/usr/bin/apt-get",append([]string{"install","-y"},packages...)...);err!=nil{return "",fmt.Errorf("camera packages: %w",err)}
+ if err:=run("/usr/bin/apt-get",append([]string{"-o","DPkg::Lock::Timeout=120","install","-y"},packages...)...);err!=nil{return "",fmt.Errorf("camera packages: %w",err)}
  if backend=="depthai"{
   for _,p:=range []string{"/opt/maincreate","/opt/maincreate/camera","/opt/maincreate/camera/venv"}{
    if err:=os.Mkdir(p,0755);err!=nil&&!os.IsExist(err){return "",err}

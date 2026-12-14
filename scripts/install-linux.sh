@@ -92,7 +92,8 @@ install_dependencies() {
     DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates
   fi
   DEBIAN_FRONTEND=noninteractive apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get install -y avahi-daemon avahi-utils openssh-server nfs-common util-linux
+  DEBIAN_FRONTEND=noninteractive apt-get install -y avahi-daemon avahi-utils openssh-server nfs-common util-linux ffmpeg
+  /usr/bin/ffmpeg -hide_banner -encoders | grep -E '[[:space:]]libx264[[:space:]]' >/dev/null
   systemctl enable --now avahi-daemon ssh
   systemctl is-active --quiet avahi-daemon
   systemctl is-active --quiet ssh
