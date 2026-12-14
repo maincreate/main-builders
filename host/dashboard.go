@@ -157,7 +157,7 @@ func dashCameraControl(w http.ResponseWriter,r *http.Request){
 // Called with cameraView locked; recorder locking follows the established
 // cameraView -> recorder order used by frame publication and arm.
 func cancelUnusedPreviewLocked(now time.Time){
- if cameraView.mode=="preview"&&cameraView.stopRequested&&cameraView.captureConsumers==0&&cameraView.cancel!=nil&&!recordingOwnsPreview(cameraView.previewSession,now){cameraView.cancel()}
+ if cameraView.mode=="preview"&&cameraView.stopRequested&&cameraView.captureConsumers==0&&cameraView.cancel!=nil&&!recordingOwnsPreview(cameraView.previewSession,now)&&!diagnosticOwnsCamera(cameraView.id,now){cameraView.cancel()}
 }
 func startCameraPreview(id,action string)error{
  if !validCameraID(id)||(action!="snapshot"&&action!="live"){return fmt.Errorf("Invalid camera request")}
@@ -189,6 +189,7 @@ func publishPreview(b,depth []byte,meta previewMeta){
  cameraView.Lock();defer cameraView.Unlock()
  cameraView.frame=b;cameraView.depth=depth;cameraView.pipelineMode=meta.PipelineMode;if cameraView.pipelineMode==""{cameraView.pipelineMode="rgb"}
  cameraView.lensPosition=meta.Lens;cameraView.whiteBalance=meta.WB;cameraView.exposure=meta.Exposure;cameraView.iso=meta.ISO;cameraView.frameAt=time.Now();cameraView.sequence++;cameraView.metrics.observe(cameraView.frameAt,meta,len(b),cameraView.effectiveFPS,cameraView.captureAttempt);recordPreviewFrameMeasured(cameraView.previewSession,cameraView.id,b,cameraView.frameAt,cameraView.pipelineMode,meta,cameraView.effectiveFPS,cameraView.captureAttempt)
+ diagnosticObserveCamera(cameraView.id,cameraView.frameAt,b)
  cameraView.fpsFrames++;if elapsed:=time.Since(cameraView.fpsStart);elapsed>=time.Second{cameraView.captureFPS=float64(cameraView.fpsFrames)/elapsed.Seconds();cameraView.fpsStart=time.Now();cameraView.fpsFrames=0}
 }
 func readPreviewPacket(r io.Reader)([]byte,error){var n uint32;if e:=binary.Read(r,binary.BigEndian,&n);e!=nil{return nil,e};if n>4*1024*1024{return nil,fmt.Errorf("preview packet too large")};b:=make([]byte,n);_,e:=io.ReadFull(r,b);return b,e}
