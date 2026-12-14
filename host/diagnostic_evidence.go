@@ -26,6 +26,7 @@ type diagnosticMetadata struct {
  ID string `json:"id"`
  Port string `json:"port,omitempty"`
  Baud string `json:"baud,omitempty"`
+ USBIdentityHash string `json:"usb_identity_hash,omitempty"`
  CameraID string `json:"camera_id,omitempty"`
  CameraWarning string `json:"camera_warning,omitempty"`
  FPS int `json:"fps,omitempty"`
