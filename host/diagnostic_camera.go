@@ -2,7 +2,6 @@ package main
 
 import(
  "errors"
- "os"
  "time"
 )
 
@@ -26,7 +25,7 @@ func resolveDiagnosticCamera(requested string)(string,string){
  return "","no camera connected; serial-only diagnostics"
 }
 func prepareDiagnosticCamera(id string,hasSerial bool)error{
- if _,e:=os.Stat(cameraFFmpeg);e!=nil{return errors.New("FFmpeg not installed")}
+ if e:=checkBuilderFFmpeg();e!=nil{return e}
  cameraView.Lock();mode,activeID:=cameraView.mode,cameraView.id;cameraView.Unlock()
  if mode==""{if e:=startCameraPreview(id,"live");e!=nil{return e}}
  if mode!=""&&(mode!="preview"||activeID!=id){return errors.New("camera busy")}
