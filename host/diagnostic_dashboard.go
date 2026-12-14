@@ -38,6 +38,7 @@ func openDiagnosticBundle(id string)(*os.File,error){
 }
 func dashDiagnostics(w http.ResponseWriter,r *http.Request){
  if r.Method=="GET"{
+  if port:=r.URL.Query().Get("port");port!=""{defaults,e:=diagnosticDefaultsForPort(port);if e!=nil{http.Error(w,e.Error(),404);return};dashJSON(w,defaults);return}
   id:=r.URL.Query().Get("id")
   if id!=""{meta,e:=diagnosticStatus(id);if e!=nil{http.Error(w,"Session unavailable",404);return};dashJSON(w,meta);return}
   rows,e:=listDiagnosticSessions();if e!=nil{http.Error(w,"Diagnostic inventory unavailable",503);return};dashJSON(w,rows);return
@@ -77,7 +78,7 @@ func dashDiagnosticPage(w http.ResponseWriter,r *http.Request){
 const diagnosticPageHTML=`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Support bundles · MainCreate</title><style>
 body{font:15px system-ui,sans-serif;color:#e5e7eb;background:#101418;margin:0 auto;padding:24px;max-width:960px}a{color:#93c5fd}section{padding:20px;border:1px solid #38424d;border-radius:10px;margin:20px 0}label{display:block;margin:12px 0}input,select,button{font:inherit;background:#202830;color:inherit;border:1px solid #64748b;border-radius:6px;padding:8px}button{cursor:pointer;margin:4px}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere}article{padding:12px 0;border-bottom:1px solid #38424d}small{color:#aab6c4}input,select{max-width:95%}
 </style></head><body><a href="/">← Builder dashboard</a><h1>Support bundles</h1><p>Connected cameras are included automatically. Without a camera, serial capture still works. Evidence stays on this Builder.</p>
-<section><h2>Start diagnostic session</h2><label>USB serial port (optional)<input id="port" placeholder="/dev/ttyACM0" list="ports"></label><datalist id="ports"></datalist><label>Serial baud<input id="baud" value="115200" inputmode="numeric"></label><label>Camera (optional)<select id="camera"><option value="">Automatic (if connected)</option></select></label><label>Camera sample FPS<input id="fps" value="15" inputmode="numeric"></label><label>Maximum duration (seconds)<input id="duration" value="300" inputmode="numeric"></label><button id="start">Start recording</button><p id="message" role="status"></p></section>
+<section><h2>Start diagnostic session</h2><p id="selectedDevice" role="status"></p><label>USB serial port (optional)<input id="port" placeholder="/dev/ttyACM0" list="ports"></label><datalist id="ports"></datalist><label>Serial baud<input id="baud" value="115200" inputmode="numeric"><small id="baudSource">Default; confirm the device baud rate.</small></label><label>Camera (optional)<select id="camera"><option value="">Automatic (if connected)</option></select></label><label>Camera sample FPS<input id="fps" value="15" inputmode="numeric"></label><label>Maximum duration (seconds)<input id="duration" value="300" inputmode="numeric"></label><button id="start">Start recording</button><p id="message" role="status"></p></section>
 <section><h2>Diagnostic sessions</h2><div id="sessions"></div></section>
 <script>
 const el=id=>document.getElementById(id),msg=el('message');
@@ -87,5 +88,21 @@ el('start').onclick=async()=>{el('start').disabled=true;try{await act({action:'s
 function node(tag,text){const e=document.createElement(tag);e.textContent=text;return e}
 async function refresh(){try{const rows=await api();const list=el('sessions');list.replaceChildren();for(const s of rows){const a=document.createElement('article');a.append(node('strong',s.state+' · '+new Date(s.started_at).toLocaleString()),node('p',[s.port,s.camera_id,s.id].filter(Boolean).join(' · ')),node('small',([s.reason,s.camera_warning].filter(Boolean).join(' · '))+' · '+s.frames+' frames · '+Math.round(s.source_bytes/1024)+' KiB'));if(s.state==='recording'){const b=node('button','Stop & package');b.onclick=()=>act({action:'stop',id:s.id});const n=node('button','Add observation');n.onclick=()=>{const observation=prompt('Observation');if(observation)act({action:'annotate',id:s.id,observation})};a.append(b,n)}if(s.state==='ready'||s.state==='partial'){const d=node('a','Download support bundle');d.href='/api/diagnostics/download?id='+encodeURIComponent(s.id);a.append(document.createElement('br'),d)}list.append(a)}if(!rows.length)list.append(node('p','No sessions yet.'))}catch(e){el('sessions').textContent=e.message}}
 async function inventory(){try{const r=await fetch('/api/cameras');if(r.ok){const x=await r.json();for(const c of x.cameras||[]){const o=node('option',c.name||c.id);o.value=c.id;el('camera').append(o)}}}catch(e){}try{const r=await fetch('/api/devices');if(r.ok){const x=await r.json();for(const d of Array.isArray(x)?x:[]){const p=d.port||d.path||d.device;if(typeof p==='string'&&p.startsWith('/dev/tty')){const o=node('option','');o.value=p;el('ports').append(o)}}}}catch(e){}}
+const selectedPort=new URLSearchParams(location.search).get('port');
+let baudEdited=false;el('baud').addEventListener('input',()=>{baudEdited=true;el('baudSource').textContent='Manually selected baud rate'});
+let defaultsGeneration=0;
+async function prefillDevice(port){
+ const generation=++defaultsGeneration;
+ if(!port)return;
+ el('selectedDevice').textContent='Checking '+port+'…';
+ try{
+  const r=await fetch('/api/diagnostics?port='+encodeURIComponent(port));if(!r.ok)throw Error(await r.text());const d=await r.json();
+  if(generation!==defaultsGeneration||el('port').value.trim()!==port)return;
+  el('selectedDevice').textContent=[d.product||d.description,d.port,d.serial_number?'Serial '+d.serial_number:''].filter(Boolean).join(' · ');
+  if(!baudEdited){el('baud').value=d.baud;el('baudSource').textContent=d.baud_source}
+ }catch(e){if(generation===defaultsGeneration){el('selectedDevice').textContent=e.message;el('baudSource').textContent='Confirm the device and baud rate before recording.'}}
+}
+el('port').addEventListener('change',()=>{baudEdited=false;prefillDevice(el('port').value.trim())});
+if(selectedPort){el('port').value=selectedPort;prefillDevice(selectedPort)}
 inventory();refresh();setInterval(refresh,2000);
 </script></body></html>`

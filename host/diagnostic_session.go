@@ -111,7 +111,8 @@ func startDiagnosticSession(id,port,baud,cameraID,fpsText,duration string)(strin
  fps:=15
  if cameraID!=""&&!validCameraID(cameraID){return "",errors.New("invalid camera ID")}
  if fpsText!=""{fps,e=strconv.Atoi(fpsText);if e!=nil||fps<1||fps>30{return "",errors.New("invalid camera frame rate")}}
- if port!=""{if _,e=serialBaud(baud);e!=nil{return "",e};if _,e=serialUSBIdentity(port);e!=nil{return "",e}}
+ identityHash:=""
+ if port!=""{if _,e=serialBaud(baud);e!=nil{return "",e};identity,err:=serialUSBIdentity(port);if err!=nil{return "",err};identityHash=diagnosticUSBIdentityHash(identity)}
  diagnostics.Lock()
  if diagnostics.starting{diagnostics.Unlock();return "",errors.New("another diagnostic session is starting")}
  if old:=diagnostics.current;old!=nil{select{case <-old.done:default:diagnostics.Unlock();return "",errors.New("another diagnostic session is active or finalizing")}}
@@ -134,7 +135,7 @@ func startDiagnosticSession(id,port,baud,cameraID,fpsText,duration string)(strin
  }
  if cameraID==""{fps=0;if port==""{return "",errors.New("no evidence source available: "+cameraWarning)}}
  now:=time.Now()
- meta:=diagnosticMetadata{ID:id,Port:port,Baud:baud,CameraID:cameraID,CameraWarning:cameraWarning,FPS:fps,Start:now,Deadline:now.Add(time.Duration(seconds)*time.Second)}
+ meta:=diagnosticMetadata{ID:id,Port:port,Baud:baud,USBIdentityHash:identityHash,CameraID:cameraID,CameraWarning:cameraWarning,FPS:fps,Start:now,Deadline:now.Add(time.Duration(seconds)*time.Second)}
  if e=reserveDiagnosticSession();e!=nil{return "",e}
  evidence,e:=newDiagnosticEvidence(diagnosticRoot(),meta);if e!=nil{return "",e}
  s:=&diagnosticSession{evidence:evidence,serialID:serialID,ownsSerial:owns,queue:make(chan diagnosticSample,256),done:make(chan struct{}),armed:make(chan struct{})}

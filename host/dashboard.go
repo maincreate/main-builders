@@ -395,7 +395,7 @@ func startDashboard() func(){
  cert,e:=dashboardTLS();if e!=nil{setDashboardHealth("error",address,"TLS certificate unavailable");log.Printf("dashboard TLS: %v",e);return func(){}}
  listener,e:=net.Listen("tcp",addr);if e!=nil{setDashboardHealth("error",address,"Listener unavailable");log.Printf("dashboard listen: %v",e);return func(){}}
  mux:=http.NewServeMux()
- mux.HandleFunc("/",func(w http.ResponseWriter,r *http.Request){if r.URL.Path!="/"{http.NotFound(w,r);return};w.Header().Set("Content-Type","text/html; charset=utf-8");_,_=w.Write([]byte(strings.Replace(dashboardHTML,"</body>",`<p style="padding:12px"><a href="/diagnostics">Support bundles</a></p></body>`,1)))})
+ mux.HandleFunc("/",func(w http.ResponseWriter,r *http.Request){if r.URL.Path!="/"{http.NotFound(w,r);return};w.Header().Set("Content-Type","text/html; charset=utf-8");_,_=w.Write([]byte(dashboardHTML))})
  mux.HandleFunc("/diagnostics",dashDiagnosticPage);mux.HandleFunc("/api/diagnostics",dashDiagnostics);mux.HandleFunc("/api/diagnostics/download",dashDiagnosticDownload)
  mux.HandleFunc("/api/camera/settings",dashCameraSettings);mux.HandleFunc("/api/status",dashStatus);mux.HandleFunc("/api/jobs",dashJobs);mux.HandleFunc("/api/history",dashHistory);mux.HandleFunc("/api/devices",dashDevices);mux.HandleFunc("/api/cameras",dashCameras);mux.HandleFunc("/api/frame",dashFrame);mux.HandleFunc("/api/stream",dashStream);mux.HandleFunc("/api/camera",dashCameraControl)
  server:=&http.Server{Addr:addr,ReadHeaderTimeout:5*time.Second,ReadTimeout:15*time.Second,WriteTimeout:30*time.Second,IdleTimeout:30*time.Second,TLSConfig:&tls.Config{MinVersion:tls.VersionTLS12,Certificates:[]tls.Certificate{cert}},Handler:dashboardAuth(mux,authenticateLinux)}
