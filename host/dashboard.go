@@ -168,13 +168,13 @@ func startCameraPreview(id,action string)error{
  duration:=5*time.Minute;if action=="snapshot"{duration=45*time.Second}
  ctx,cancel:=context.WithCancel(context.Background())
  expires:=time.Now().Add(duration)
- cameraView.Lock();cameraView.previewSession++;cameraView.diagnostic=cameraHostDiagnostic{};cameraView.metrics=captureStats{};cameraView.captureAttempt=0;cameraView.previewError="";cameraView.recoveryStatus="";cameraView.requestedFPS=0;cameraView.effectiveFPS=0;cameraView.mode="preview";cameraView.livePreview=action=="live";cameraView.stopRequested=false;cameraView.captureFPS=0;cameraView.fpsStart=time.Now();cameraView.fpsFrames=0;cameraView.id=id;cameraView.depth=nil;cameraView.pipelineMode="rgb";cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;cameraView.Unlock()
+ cameraView.Lock();cameraView.previewSession++;cameraView.diagnostic=cameraHostDiagnostic{};cameraView.metrics=captureStats{};cameraView.captureAttempt=0;cameraView.previewError="";cameraView.recoveryStatus="";cameraView.requestedFPS=0;cameraView.effectiveFPS=0;cameraView.mode="preview";cameraView.livePreview=action=="live";cameraView.stopRequested=false;cameraView.captureFPS=0;cameraView.fpsStart=time.Now();cameraView.fpsFrames=0;cameraView.id=id;cameraView.depth=nil;cameraView.pipelineMode="rgb";cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{};cameraView.cancel=cancel;session:=cameraView.previewSession;cameraView.Unlock()
  go func(){
   defer cameraLock.Unlock();defer cancel()
   // The preview timeout releases only the viewer lease. An armed recorder
   // or an in-flight capture still owns the underlying camera acquisition.
   go func(){ticker:=time.NewTicker(250*time.Millisecond);defer ticker.Stop();for{select{case <-ctx.Done():return;case now:=<-ticker.C:
-   cameraView.Lock();if !now.Before(expires){cameraView.stopRequested=true};cancelUnusedPreviewLocked(now);cameraView.Unlock()
+   cameraView.Lock();if cameraView.previewSession==session{if !now.Before(expires){cameraView.stopRequested=true};cancelUnusedPreviewLocked(now)};cameraView.Unlock()
   }}}()
   defer func(){cameraDiscoveryCache.Lock();cameraDiscoveryCache.at=time.Now();cameraDiscoveryCache.Unlock()}()
   defer func(){cameraView.Lock();finishRecordingSession(cameraView.previewSession,"preview_ended");cameraView.mode="";cameraView.livePreview=false;cameraView.captureFPS=0;cameraView.cancel=nil;cameraView.depth=nil;if action=="live"{cameraView.frame=nil;cameraView.lensPosition=nil;cameraView.whiteBalance=nil;cameraView.exposure=nil;cameraView.iso=nil;cameraView.frameAt=time.Time{};cameraView.frameExpires=time.Time{}}else if len(cameraView.frame)>0{cameraView.frameExpires=time.Now().Add(5*time.Minute)};cameraView.Unlock()}()
