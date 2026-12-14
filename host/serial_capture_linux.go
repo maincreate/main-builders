@@ -122,6 +122,7 @@ func rollingSerialLimit(value string)(int,error){
  return 0,errors.New("serial buffer limit must be 64, 256, 512 or 1024 KiB")
 }
 func (s *serialCapture) appendLocked(data []byte,now time.Time,deviceData bool){
+ diagnosticObserveSerial(s.id,now,data)
  if deviceData{s.received+=int64(len(data))}
  s.pruneLocked(now)
  entry:=append([]byte("["+now.UTC().Format(time.RFC3339Nano)+"] "),data...)
