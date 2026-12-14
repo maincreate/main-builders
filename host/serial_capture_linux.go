@@ -47,8 +47,39 @@ type serialCapture struct {
 var serialCaptureState struct{sync.Mutex; sessions map[string]*serialCapture}
 
 func serialBaud(value string)(uint32,error){
- switch value{case "9600":return syscall.B9600,nil;case "57600":return syscall.B57600,nil;case "115200":return syscall.B115200,nil;case "230400":return syscall.B230400,nil;case "460800":return syscall.B460800,nil;case "921600":return syscall.B921600,nil}
- return 0,errors.New("unsupported serial baud")
+ rate,err:=strconv.ParseUint(value,10,32)
+ if err!=nil||rate<50||rate>12000000||strconv.FormatUint(rate,10)!=value{return 0,errors.New("serial baud must be a decimal integer from 50 to 12000000")}
+ return uint32(rate),nil
+}
+// Linux asm-generic termios2 ABI (amd64 and arm64). Unlike TCSETS, BOTHER
+// permits explicit numeric speeds outside the legacy baud constant table.
+type serialTermios2 struct{
+ Iflag,Oflag,Cflag,Lflag uint32
+ Line uint8
+ Cc [19]uint8
+ Ispeed,Ospeed uint32
+}
+const serialTCGETS2=0x802c542a
+const serialTCSETS2=0x402c542b
+const serialBOTHER=0x1000
+func configureSerialBaud(fd int,baud uint32)error{
+ var term serialTermios2
+ _,_,errno:=syscall.Syscall(syscall.SYS_IOCTL,uintptr(fd),serialTCGETS2,uintptr(unsafe.Pointer(&term)))
+ if errno!=0{return fmt.Errorf("read serial settings: %w",errno)}
+ term.Iflag=0;term.Oflag=0;term.Lflag=0
+ term.Cflag=serialBOTHER|syscall.CS8|syscall.CREAD|syscall.CLOCAL
+ term.Ispeed=baud;term.Ospeed=baud
+ term.Cc[syscall.VMIN]=0;term.Cc[syscall.VTIME]=0
+ _,_,errno=syscall.Syscall(syscall.SYS_IOCTL,uintptr(fd),serialTCSETS2,uintptr(unsafe.Pointer(&term)))
+ if errno!=0{return fmt.Errorf("set serial baud %d: %w",baud,errno)}
+ _,_,errno=syscall.Syscall(syscall.SYS_IOCTL,uintptr(fd),serialTCGETS2,uintptr(unsafe.Pointer(&term)))
+ if errno!=0{return fmt.Errorf("verify serial baud: %w",errno)}
+ // Drivers may round to a realizable divisor. Reject a material mismatch,
+ // but do not mistake kernel readback for physical wire-rate verification.
+ for _,actual:=range []uint32{term.Ispeed,term.Ospeed}{
+  if uint64(actual)*100<uint64(baud)*98||uint64(actual)*100>uint64(baud)*102{return fmt.Errorf("serial driver returned %d baud for requested %d",actual,baud)}
+ }
+ return nil
 }
 func serialUSBIdentity(port string)(string,error){
  if !esp32PortName.MatchString(port){return "",errors.New("invalid USB serial port")}
@@ -68,15 +99,7 @@ func openSerialMode(port,identity string,baud uint32,access int)(int,error){
  fd,err:=syscall.Open(port,access|syscall.O_NOCTTY|syscall.O_NONBLOCK|syscall.O_CLOEXEC|syscall.O_NOFOLLOW,0);if err!=nil{return -1,err}
  var stat syscall.Stat_t
  if err=syscall.Fstat(fd,&stat);err!=nil||stat.Mode&syscall.S_IFMT!=syscall.S_IFCHR{syscall.Close(fd);return -1,errors.New("serial handle not a character device")}
- var term syscall.Termios
- _,_,errno:=syscall.Syscall(syscall.SYS_IOCTL,uintptr(fd),uintptr(syscall.TCGETS),uintptr(unsafe.Pointer(&term)))
- if errno!=0{syscall.Close(fd);return -1,errno}
- term.Iflag=0;term.Oflag=0;term.Lflag=0
- term.Cflag=baud|syscall.CS8|syscall.CREAD|syscall.CLOCAL
- term.Ispeed=baud;term.Ospeed=baud
- term.Cc[syscall.VMIN]=0;term.Cc[syscall.VTIME]=0
- _,_,errno=syscall.Syscall(syscall.SYS_IOCTL,uintptr(fd),uintptr(syscall.TCSETS),uintptr(unsafe.Pointer(&term)))
- if errno!=0{syscall.Close(fd);return -1,errno}
+ if err=configureSerialBaud(fd,baud);err!=nil{syscall.Close(fd);return -1,err}
  after,err:=serialUSBIdentity(port);if err!=nil||after!=identity{syscall.Close(fd);return -1,errors.New("USB serial identity changed during open")}
  return fd,nil
 }
@@ -119,7 +142,7 @@ func (s *serialCapture) run(baud uint32){
  access:=syscall.O_RDONLY;if s.rolling{access=syscall.O_RDWR}
  for s.rolling||time.Now().Before(s.deadline){
   select{case <-s.stop:return;default:}
-  now:=time.Now()
+  now:=time.Now();readData:=false
   // A gesture or exclusive tool owns the descriptor while this lock is held.
   s.ioMu.Lock()
   if s.fd>=0&&now.After(nextCheck){
@@ -130,12 +153,14 @@ func (s *serialCapture) run(baud uint32){
    if now.After(nextRetry){nextRetry=now.Add(time.Second);if opened,err:=openSerialMode(s.port,s.identity,baud,access);err==nil{s.fd=opened;s.mu.Lock();s.connected=true;s.reconnects++;s.mu.Unlock();s.event("same USB device reconnected");nextCheck=now.Add(time.Second)}}
   }else{
    n,err:=syscall.Read(s.fd,buf)
-   if n>0{s.mu.Lock();s.appendLocked(buf[:n],time.Now(),true);s.mu.Unlock()}
+   if n>0{readData=true;s.mu.Lock();s.appendLocked(buf[:n],time.Now(),true);s.mu.Unlock()}
    if err!=nil&&err!=syscall.EAGAIN&&err!=syscall.EWOULDBLOCK&&err!=syscall.EINTR{s.closeLocked();s.event("serial read interrupted; attempting same-device reconnect")}
   }
   s.ioMu.Unlock()
   s.mu.Lock();s.pruneLocked(time.Now());s.mu.Unlock()
-  select{case <-s.stop:return;case <-time.After(10*time.Millisecond):}
+  // Drain available data without a fixed 10ms pause per 4KiB at high baud.
+  if readData{continue}
+  select{case <-s.stop:return;case <-time.After(time.Millisecond):}
  }
 }
 func activeSerialAtPort(port string)*serialCapture{

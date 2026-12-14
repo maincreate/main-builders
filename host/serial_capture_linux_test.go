@@ -1,7 +1,7 @@
 //go:build linux
 
 package main
-import ("bytes";"testing";"time";"os";"path/filepath";"encoding/json")
+import ("bytes";"testing";"time";"os";"path/filepath";"encoding/json";"syscall";"unsafe";"strconv")
 func TestSerialCaptureRing(t *testing.T){
  s:=&serialCapture{};now:=time.Unix(0,0)
  s.appendLocked(bytes.Repeat([]byte("a"),serialBufferLimit),now,true)
@@ -9,8 +9,20 @@ func TestSerialCaptureRing(t *testing.T){
  if len(s.log)>serialBufferLimit||s.dropped==0||!bytes.Contains(s.log,[]byte("panic: test"))||s.received!=serialBufferLimit+11{t.Fatalf("ring invariant failed: size=%d dropped=%d received=%d",len(s.log),s.dropped,s.received)}
 }
 func TestSerialCaptureBaud(t *testing.T){
- if _,err:=serialBaud("115200");err!=nil{t.Fatal(err)}
- if _,err:=serialBaud("invalid");err==nil{t.Fatal("accepted arbitrary baud")}
+ for _,rate:=range []uint32{50,9600,115200,921600,1152000,2000000,4000000,5000000,6000000,1234567,12000000}{
+  got,err:=serialBaud(strconv.FormatUint(uint64(rate),10));if err!=nil||got!=rate{t.Fatalf("baud %d: got %d, %v",rate,got,err)}
+ }
+ for _,value:=range []string{"invalid","0","49","12000001","-1","+50","00050","1e6"," 9600"}{
+  if _,err:=serialBaud(value);err==nil{t.Fatalf("accepted invalid baud %q",value)}
+ }
+}
+func TestSerialBaudKernelReadback(t *testing.T){
+ if unsafe.Sizeof(serialTermios2{})!=44{t.Fatal("unexpected Linux termios2 ABI")}
+ fd,err:=syscall.Open("/dev/ptmx",syscall.O_RDWR|syscall.O_NOCTTY,0)
+ if err!=nil{t.Skipf("no pseudo-terminal: %v",err)};defer syscall.Close(fd)
+ for _,rate:=range []uint32{115200,2000000,6000000,12000000}{
+  if err=configureSerialBaud(fd,rate);err!=nil{t.Fatalf("baud %d: %v",rate,err)}
+ }
 }
 
 func TestSerialCaptureAgeRetention(t *testing.T){
