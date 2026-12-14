@@ -10,7 +10,6 @@ import(
  "image/color"
  "image/jpeg"
  "io"
- "os"
  "path/filepath"
  "strings"
  "testing"
