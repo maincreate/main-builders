@@ -139,6 +139,7 @@ func startDiagnosticSession(id,port,baud,cameraID,fpsText,duration string)(strin
  }
  now:=time.Now()
  meta:=diagnosticMetadata{ID:id,Port:port,Baud:baud,CameraID:cameraID,FPS:fps,Start:now,Deadline:now.Add(time.Duration(seconds)*time.Second)}
+ if e=reserveDiagnosticSession();e!=nil{return "",e}
  evidence,e:=newDiagnosticEvidence(diagnosticRoot(),meta);if e!=nil{return "",e}
  s:=&diagnosticSession{evidence:evidence,serialID:serialID,ownsSerial:owns,queue:make(chan diagnosticSample,256),done:make(chan struct{}),armed:make(chan struct{})}
  diagnostics.Lock();diagnostics.current=s;diagnostics.Unlock()

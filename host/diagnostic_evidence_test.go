@@ -32,6 +32,7 @@ func TestDiagnosticEvidenceZIP(t *testing.T){
  z,e:=zip.OpenReader(filepath.Join(d.dir,"support.zip"));if e!=nil{t.Fatal(e)};defer z.Close()
  files:=map[string][]byte{}
  for _,f:=range z.File{r,e:=f.Open();if e!=nil{t.Fatal(e)};files[f.Name],e=io.ReadAll(r);r.Close();if e!=nil{t.Fatal(e)}}
+ if _,ok:=files["recording.mp4"];ok{t.Fatal("serial-only bundle must not require or include video")}
  log:=string(files["serial.log"])
  if !strings.Contains(log,"boot")||!strings.Contains(log,"USB tty removed")||!strings.Contains(log,"Guru Meditation Error")||strings.Contains(log,"outside session"){t.Fatal("wrong session contents",log)}
  for n,b:=range files{if n=="checksums.sha256"{continue};hash:=sha256.Sum256(b);if !strings.Contains(string(files["checksums.sha256"]),hex.EncodeToString(hash[:])+"  "+n){t.Fatalf("checksum missing for %s",n)}}
