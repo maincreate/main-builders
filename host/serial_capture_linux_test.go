@@ -59,3 +59,10 @@ func TestRollingSerialBufferLimit(t *testing.T){
  s.appendLocked([]byte("recent"),now,true)
  if len(s.log)>s.limit()||s.dropped==0||!bytes.Contains(s.log,[]byte("recent")){t.Fatal("configured limit violated")}
 }
+
+func TestSerialSupportLog(t *testing.T){
+ raw:=[]byte("startup\r\nGuru Meditation Error\n\x00\xff\n")
+ want:=[]byte("startup\r\nGuru Meditation Error\n\\x00\uFFFD\n")
+ if got:=serialSupportLog(raw);!bytes.Equal(got,want){t.Fatalf("support log %q, want %q",got,want)}
+ if raw[len(raw)-2]!=0xff{t.Fatal("original evidence modified")}
+}

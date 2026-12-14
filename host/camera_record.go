@@ -10,6 +10,11 @@ func expireRecordingLocked(now time.Time){
  if !r.End.IsZero()&&now.Sub(r.End)>recordingRetention{recorder.Current=nil}
 }
 func stopRecordingLocked(r *cameraRecording,why string,now time.Time){if r.End.IsZero(){r.End=now;r.Reason=why;time.AfterFunc(recordingRetention+time.Second,func(){recorder.Lock();defer recorder.Unlock();expireRecordingLocked(time.Now())})}}
+func recordingOwnsPreview(session uint64,now time.Time)bool{
+ recorder.Lock();defer recorder.Unlock();expireRecordingLocked(now)
+ r:=recorder.Current
+ return r!=nil&&r.Session==session&&r.End.IsZero()
+}
 func finishRecordingSession(session uint64,why string){recorder.Lock();defer recorder.Unlock();if r:=recorder.Current;r!=nil&&r.Session==session{stopRecordingLocked(r,why,time.Now())}}
 func recordPreviewFrame(session uint64,id string,b []byte,at time.Time,mode string){recordPreviewFrameMeasured(session,id,b,at,mode,previewMeta{},0,0)}
 func recordHostDiagnostic(session uint64,diag cameraHostDiagnostic){recorder.Lock();defer recorder.Unlock();if r:=recorder.Current;r!=nil&&r.Session==session&&r.End.IsZero(){if len(r.HostDiagnostics)>=4{r.HostDiagnostics=r.HostDiagnostics[1:]};r.HostDiagnostics=append(r.HostDiagnostics,diag)}}

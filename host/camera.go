@@ -205,7 +205,7 @@ func captureCamera(c config,jobID,id string,count int, requestedMode ...string)(
 
 func captureSharedCamera(c config,jobID,id string,count int,requestedMode ...string)(string,error){
  cameraView.Lock();if cameraView.mode==""||cameraView.id!=id{cameraView.Unlock();return "",errors.New("Camera busy or existing session ended; retry capture")};cameraView.captureConsumers++;cameraView.Unlock()
- defer func(){cameraView.Lock();cameraView.captureConsumers--;if cameraView.captureConsumers==0&&cameraView.stopRequested&&cameraView.cancel!=nil{cameraView.cancel()};cameraView.Unlock()}()
+ defer func(){cameraView.Lock();cameraView.captureConsumers--;cancelUnusedPreviewLocked(time.Now());cameraView.Unlock()}()
  started:=time.Now().UTC()
  var last time.Time
  var lens,wb,exposure,iso *int

@@ -39,6 +39,9 @@ type serialCapture struct {
  connected bool
  received,dropped int64
  reconnects int
+ lastReconnectMS int64
+ lastTTYAddToOpenMS *int64
+ lastReconnectTrigger string
  log []byte
  stop chan struct{}
  done chan struct{}
@@ -119,6 +122,7 @@ func rollingSerialLimit(value string)(int,error){
  return 0,errors.New("serial buffer limit must be 64, 256, 512 or 1024 KiB")
 }
 func (s *serialCapture) appendLocked(data []byte,now time.Time,deviceData bool){
+ diagnosticObserveSerial(s.id,now,data,deviceData)
  if deviceData{s.received+=int64(len(data))}
  s.pruneLocked(now)
  entry:=append([]byte("["+now.UTC().Format(time.RFC3339Nano)+"] "),data...)
@@ -138,23 +142,56 @@ func (s *serialCapture) closeLocked(){
 func (s *serialCapture) run(baud uint32){
  defer func(){s.ioMu.Lock();s.closeLocked();s.ioMu.Unlock();s.mu.Lock();s.ended=time.Now();s.appendLocked([]byte("[capture] session ended"),s.ended,false);s.mu.Unlock();close(s.done)}()
  s.event("serial session started; original identity required for attachment")
+ monitor,monitorErr:=openSerialUevents()
+ if monitorErr!=nil{s.event("kernel tty event monitor unavailable; using fast polling: "+monitorErr.Error())}else{defer syscall.Close(monitor);s.event("kernel tty event monitor active")}
+ eventBuf:=make([]byte,8192)
  buf:=make([]byte,4096);nextCheck:=time.Now().Add(time.Second);nextRetry:=time.Time{}
+ disconnectedAt:=time.Time{};fastSince:=time.Now();ttyAddedAt:=time.Time{};ttyAddedPort:=""
  access:=syscall.O_RDONLY;if s.rolling{access=syscall.O_RDWR}
  for s.rolling||time.Now().Before(s.deadline){
   select{case <-s.stop:return;default:}
-  now:=time.Now();readData:=false
+  readData:=false
   // A gesture or exclusive tool owns the descriptor while this lock is held.
   s.ioMu.Lock()
-  if s.fd>=0&&now.After(nextCheck){
+  now:=time.Now()
+  markDisconnected:=func(why string){
+   s.closeLocked();disconnectedAt=now;fastSince=now;nextRetry=time.Time{};ttyAddedAt=time.Time{};ttyAddedPort=""
+   s.event(why)
+  }
+  // A remove affects only the current tty; any add can wake a disconnected
+  // capture, but the unique enrolled USB identity still authorizes attachment.
+  drainSerialUevents(monitor,eventBuf,func(ev serialTTYEvent){
+   if ev.action=="remove"{
+    if s.fd>=0&&ev.port==s.port{markDisconnected("USB tty removed; reconnect pending")}
+    if ev.port==ttyAddedPort{ttyAddedAt=time.Time{};ttyAddedPort=""}
+   }else if ev.action=="add"&&s.fd<0{
+    ttyAddedAt=time.Now();ttyAddedPort=ev.port;fastSince=ttyAddedAt;nextRetry=time.Time{}
+   }
+  })
+  if s.fd>=0&&!now.Before(nextCheck){
    nextCheck=now.Add(time.Second)
-   if identity,err:=serialUSBIdentity(s.port);err!=nil||identity!=s.identity{s.closeLocked();s.event("USB disconnected or identity changed")}
+   if identity,err:=serialUSBIdentity(s.port);err!=nil||identity!=s.identity{markDisconnected("USB disconnected or identity changed")}
   }
   if s.fd<0{
-   if now.After(nextRetry){nextRetry=now.Add(time.Second);if opened,err:=openSerialMode(s.port,s.identity,baud,access);err==nil{s.fd=opened;s.mu.Lock();s.connected=true;s.reconnects++;s.mu.Unlock();s.event("same USB device reconnected");nextCheck=now.Add(time.Second)}}
-  }else{
+   if disconnectedAt.IsZero(){disconnectedAt=now;fastSince=now;nextRetry=time.Time{}}
+   if !now.Before(nextRetry){
+    nextRetry=now.Add(serialRetryInterval(now,fastSince))
+    if opened,err:=s.reconnectSerial(baud,access);err==nil{
+     s.fd=opened;openedAt:=time.Now();trigger:="poll";var eventDelay *int64
+     if !ttyAddedAt.IsZero()&&ttyAddedPort==s.port{ms:=openedAt.Sub(ttyAddedAt).Milliseconds();eventDelay=&ms;trigger="tty_add"}
+     elapsed:=openedAt.Sub(disconnectedAt).Milliseconds()
+     s.mu.Lock();s.connected=true;s.reconnects++;s.lastReconnectMS=elapsed;s.lastTTYAddToOpenMS=eventDelay;s.lastReconnectTrigger=trigger;s.mu.Unlock()
+     s.event(fmt.Sprintf("same USB device reconnected; trigger=%s downtime_ms=%d",trigger,elapsed))
+     if eventDelay!=nil{s.event(fmt.Sprintf("tty add observed to serial configured: %d ms",*eventDelay))}
+     disconnectedAt=time.Time{};ttyAddedAt=time.Time{};ttyAddedPort="";nextCheck=openedAt.Add(time.Second);nextRetry=time.Time{}
+    }
+   }
+  }
+  // Read immediately on a successful reopen, not on the next polling tick.
+  if s.fd>=0{
    n,err:=syscall.Read(s.fd,buf)
    if n>0{readData=true;s.mu.Lock();s.appendLocked(buf[:n],time.Now(),true);s.mu.Unlock()}
-   if err!=nil&&err!=syscall.EAGAIN&&err!=syscall.EWOULDBLOCK&&err!=syscall.EINTR{s.closeLocked();s.event("serial read interrupted; attempting same-device reconnect")}
+   if err!=nil&&err!=syscall.EAGAIN&&err!=syscall.EWOULDBLOCK&&err!=syscall.EINTR{markDisconnected("serial read interrupted; attempting same-device reconnect")}
   }
   s.ioMu.Unlock()
   s.mu.Lock();s.pruneLocked(time.Now());s.mu.Unlock()
@@ -174,6 +211,7 @@ func serialCaptureBusy(port string)bool{return activeSerialAtPort(port)!=nil}
 func suspendSerialForTool(port string)(func(),error){
  s:=activeSerialAtPort(port);if s==nil{return func(){},nil}
  s.ioMu.Lock()
+ if s.port!=port{s.ioMu.Unlock();return nil,errors.New("serial port changed during tool acquisition; refresh inventory")}
  s.closeLocked();s.event("serial suspended for exclusive device tool")
  return func(){s.event("exclusive device tool released; reconnect pending");s.ioMu.Unlock()},nil
 }
@@ -244,22 +282,29 @@ func listSerialCaptures(c config,jobID string)(string,error){
  serialCaptureState.Lock();defer serialCaptureState.Unlock()
  rows:=[]map[string]any{}
  for _,s:=range serialCaptureState.sessions{
-  s.mu.Lock();s.pruneLocked(time.Now());rows=append(rows,map[string]any{"capture_id":s.id,"port":s.port,"baud":s.baud,"rolling":s.rolling,"active":s.ended.IsZero(),"connected":s.connected,"retained_bytes":len(s.log),"byte_limit":s.limit(),"expired_bytes":s.expired,"rolling_bytes_discarded":s.dropped,"started_at":s.started});s.mu.Unlock()
+  s.mu.Lock();s.pruneLocked(time.Now());rows=append(rows,map[string]any{"capture_id":s.id,"port":s.port,"baud":s.baud,"rolling":s.rolling,"active":s.ended.IsZero(),"connected":s.connected,"retained_bytes":len(s.log),"byte_limit":s.limit(),"expired_bytes":s.expired,"rolling_bytes_discarded":s.dropped,"started_at":s.started,"reconnects":s.reconnects,"last_reconnect_ms":s.lastReconnectMS,"last_tty_add_to_open_ms":s.lastTTYAddToOpenMS,"last_reconnect_trigger":s.lastReconnectTrigger});s.mu.Unlock()
  }
  payload,err:=json.Marshal(rows);if err!=nil{return "",err}
  if err=uploadFabricAsset(c,jobID,"serial-sessions.json","application/json",payload);err!=nil{return "",err}
  return fmt.Sprintf("%d serial sessions",len(rows)),nil
+}
+// Keep the original structured capture intact; provide a companion text log
+// suitable for support tickets. NUL bytes are rendered explicitly rather than
+// silently removed (reset/baud transitions may contain binary data).
+func serialSupportLog(raw []byte) []byte {
+ return []byte(strings.ReplaceAll(strings.ToValidUTF8(string(raw),"\uFFFD"),"\x00","\\x00"))
 }
 func readSerialCapture(c config,jobID,id string)(string,error){
  s,err:=getSerialCapture(id);if err!=nil{return "",err}
  s.mu.Lock()
  s.pruneLocked(time.Now())
  raw:=append([]byte(nil),s.log...)
- report:=map[string]any{"capture_id":s.id,"port":s.port,"baud":s.baud,"started_at":s.started,"deadline":s.deadline,"ended_at":s.ended,"active":s.ended.IsZero(),"connected":s.connected,"device_bytes_received":s.received,"rolling_bytes_discarded":s.dropped,"expired_bytes":s.expired,"rolling":s.rolling,"retention_seconds":3600,"byte_limit":s.limit(),"reconnects":s.reconnects,"log":strings.ToValidUTF8(string(raw),"\uFFFD")}
+ report:=map[string]any{"capture_id":s.id,"port":s.port,"baud":s.baud,"started_at":s.started,"deadline":s.deadline,"ended_at":s.ended,"active":s.ended.IsZero(),"connected":s.connected,"device_bytes_received":s.received,"rolling_bytes_discarded":s.dropped,"expired_bytes":s.expired,"rolling":s.rolling,"retention_seconds":3600,"byte_limit":s.limit(),"reconnects":s.reconnects,"last_reconnect_ms":s.lastReconnectMS,"last_tty_add_to_open_ms":s.lastTTYAddToOpenMS,"last_reconnect_trigger":s.lastReconnectTrigger,"log":strings.ToValidUTF8(string(raw),"\uFFFD")}
  received:=s.received;s.mu.Unlock()
  if !utf8.Valid(raw){report["raw_log_base64"]=base64.StdEncoding.EncodeToString(raw)}
  payload,err:=json.MarshalIndent(report,"","  ");if err!=nil{return "",err}
  if err=uploadFabricAsset(c,jobID,"serial-capture.json","application/json",payload);err!=nil{return "",err}
+ if len(raw)>0{if err=uploadFabricAsset(c,jobID,"serial-capture.log","text/plain",serialSupportLog(raw));err!=nil{return "",err}}
  return fmt.Sprintf("Serial capture %s: %d device bytes received; %d retained log bytes",id,received,len(raw)),nil
 }
 func stopSerialCapture(id string)(string,error){
