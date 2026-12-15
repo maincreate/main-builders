@@ -67,17 +67,18 @@ func recoverDiagnosticDirectory(dir,id string)error{
   }
  }
  scanErr:=scanner.Err();timeline.Close();if scanErr!=nil{return scanErr}
- names:=[]string{"session.json","timeline.jsonl","frames.json","README.txt"}
+ names:=[]string{"session.json","timeline.json","README.txt"}
  if meta.Port!=""{
   info,e:=os.Stat(filepath.Join(dir,"serial.log"));if e!=nil{return e}
   if info.ModTime().After(end){end=info.ModTime()};names=append(names,"serial.log")
  }
- for _,frame:=range frames{names=append(names,frame.File)}
  if meta.End.After(end){end=meta.End}
  if end.After(meta.Deadline){end=meta.Deadline}
- meta.End=end;meta.State="partial";meta.Reason="recovered after interrupted recording or packaging; original frames retained; no continuous video claimed";meta.Frames=len(frames)
+ meta.End=end;meta.DurationSeconds=end.Sub(meta.Start).Seconds();meta.State="partial";meta.Reason="recovered after interrupted recording or packaging; original frames retained locally";meta.Frames=len(frames)
+ if meta.CameraID!=""&&len(frames)>0&&end.After(meta.Start){if e=encodeDiagnosticVideo(dir,meta,frames);e==nil{names=append(names,"recording.mp4")}else{meta.Reason+="; video unavailable: "+e.Error()}}
+ if e=exportDiagnosticTimeline(dir,meta);e!=nil{return e}
  if e=atomicDiagnosticJSON(filepath.Join(dir,"frames.json"),frames);e!=nil{return e}
- if e=os.WriteFile(filepath.Join(dir,"README.txt"),[]byte("Interrupted diagnostic session. This partial archive contains recovered on-disk evidence only; no recording occurred during downtime. Review sensitive content before sharing.\n"),0600);e!=nil{return e}
+ if e=os.WriteFile(filepath.Join(dir,"README.txt"),[]byte("Interrupted diagnostic session. This partial archive contains recovered on-disk evidence only; no recording occurred during downtime. Timeline elapsed_seconds matches the video start if a video was recovered. Original source frames are retained locally. Review sensitive content before sharing.\n"),0600);e!=nil{return e}
  if e=atomicDiagnosticJSON(filepath.Join(dir,"session.json"),meta);e!=nil{return e}
  if _,e=writeDiagnosticZIP(dir,names);e!=nil{meta.State="package_failed";_ = atomicDiagnosticJSON(filepath.Join(dir,"session.json"),meta);return e}
  return nil

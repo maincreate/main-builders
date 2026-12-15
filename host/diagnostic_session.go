@@ -87,19 +87,20 @@ func (s *diagnosticSession) work(){
  _=packageDiagnosticEvidence(s.evidence.dir,s.evidence.meta,s.evidence.frames)
 }
 func packageDiagnosticEvidence(dir string,meta diagnosticMetadata,frames []diagnosticFrame)error{
- names:=[]string{"session.json","timeline.jsonl","frames.json","README.txt"}
+ names:=[]string{"session.json","timeline.json","README.txt"}
  if meta.Port!=""{names=append(names,"serial.log")}
  meta.State="ready"
  if meta.Reason!="stopped"&&meta.Reason!="duration_elapsed"{meta.State="partial"}
  if meta.CameraID!=""{
   if e:=encodeDiagnosticVideo(dir,meta,frames);e!=nil{
    meta.State="partial";meta.Reason+="; video: "+e.Error()
-   // Preserve the individual captured images if MP4 encoding fails.
-   for _,frame:=range frames{names=append(names,frame.File)}
+   // Preserve raw frames locally for recovery, not in the normal export.
   }else{names=append(names,"recording.mp4")}
  }
  fail:=func(e error)error{meta.State="package_failed";meta.Reason+="; packaging: "+e.Error();_ = atomicDiagnosticJSON(filepath.Join(dir,"session.json"),meta);return e}
- readme:="MainCreate diagnostic evidence\nAll timestamps use the Builder clock (UTC). Gray video frames indicate missing camera evidence. Serial timestamps mark received chunks, not individual wire bytes. Inspect session.json and timeline.jsonl for capture status and gaps. Review sensitive content before sharing.\n"
+ meta.DurationSeconds=meta.End.Sub(meta.Start).Seconds()
+ if e:=exportDiagnosticTimeline(dir,meta);e!=nil{return fail(e)}
+ readme:="MainCreate diagnostic evidence\nTimeline event timestamps are UTC; elapsed_seconds uses the same zero point as recording.mp4. Seek to that offset in the video. Video may end up to one frame interval after the capture duration. Gray frames indicate missing camera evidence. Serial timestamps mark received chunks, not individual wire bytes. Timeline fault markers are inferred from recognizable serial text, not decoded crash causes. Consult serial.log for the complete captured text and session.json for capture status. Review sensitive content before sharing.\n"
  if e:=os.WriteFile(filepath.Join(dir,"README.txt"),[]byte(readme),0600);e!=nil{return fail(e)}
  if e:=atomicDiagnosticJSON(filepath.Join(dir,"session.json"),meta);e!=nil{return fail(e)}
  if _,e:=writeDiagnosticZIP(dir,names);e!=nil{return fail(e)}

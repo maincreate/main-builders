@@ -33,6 +33,7 @@ type diagnosticMetadata struct {
  Start time.Time `json:"started_at"`
  Deadline time.Time `json:"deadline"`
  End time.Time `json:"ended_at,omitempty"`
+ DurationSeconds float64 `json:"duration_seconds"`
  State string `json:"state"`
  Reason string `json:"reason,omitempty"`
  Bytes int64 `json:"source_bytes"`
@@ -111,7 +112,7 @@ func (d *diagnosticEvidence) finish(at time.Time,reason string)error{
  d.mu.Lock();defer d.mu.Unlock()
  if d.closed{return nil}
  if at.After(d.meta.Deadline){at=d.meta.Deadline}
- d.meta.End=at;d.meta.Reason=reason;d.meta.State="captured"
+ d.meta.End=at;d.meta.DurationSeconds=at.Sub(d.meta.Start).Seconds();d.meta.Reason=reason;d.meta.State="captured"
  var first error
  for _,f:=range []*os.File{d.serial,d.timeline}{if f!=nil{if e:=f.Sync();e!=nil&&first==nil{first=e};if e:=f.Close();e!=nil&&first==nil{first=e}}}
  d.closed=true

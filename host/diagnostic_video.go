@@ -19,7 +19,7 @@ import (
 
 // Use a constant-rate playback clock anchored to session start. Missing
 // frames are visibly gray, not time-compressed and not fabricated footage.
-// Exact source frame timestamps remain available in frames.json/timeline.
+// Exact source frame timestamps remain in the internal recovery journal.
 func diagnosticVideoFrames(w io.Writer,dir string,meta diagnosticMetadata,frames []diagnosticFrame)error{
  if meta.FPS<1||meta.FPS>30||!meta.End.After(meta.Start){return errors.New("invalid video timeline")}
  if len(frames)==0{return errors.New("no captured camera frames")}
